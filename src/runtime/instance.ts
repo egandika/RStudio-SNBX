@@ -14,8 +14,9 @@ import {
   EnumType,
   Signal,
   Vector3,
+  UDim2,
 } from "./datatypes";
-import type { EnumItem } from "./datatypes";
+import { EnumItem } from "./datatypes";
 
 // ---------------------------------------------------------------------------
 // Class hierarchy
@@ -86,7 +87,8 @@ function vectorEquals(a: Vector3, b: Vector3): boolean {
 }
 
 function cframeEquals(a: CFrame, b: CFrame): boolean {
-  return vectorEquals(a.Position, b.Position) && vectorEquals(a.Rotation, b.Rotation);
+  const left=a.GetComponents(),right=b.GetComponents();
+  return left.every((value,index)=>Object.is(value,right[index]));
 }
 
 function clamp01(value: number): number {
@@ -97,6 +99,106 @@ function clamp01(value: number): number {
 // RBXInstance
 // ---------------------------------------------------------------------------
 
+/** Copy nested runtime values without leaking editor tables into a playtest. */
+export function cloneRuntimeValue(
+  value: unknown,
+  references: Map<RBXInstance, RBXInstance>,
+  seen = new Map<object, unknown>(),
+): any {
+  if (value instanceof RBXInstance) return references.get(value) ?? value;
+  if (value instanceof Vector3) return new Vector3(value.X, value.Y, value.Z);
+  if (value instanceof CFrame)return CFrame.fromComponents(value.GetComponents());
+  if (value instanceof Color3) return new Color3(value.R, value.G, value.B);
+  if (value instanceof UDim2)
+    return new UDim2(
+      value.X.Scale,
+      value.X.Offset,
+      value.Y.Scale,
+      value.Y.Offset,
+    );
+  if (
+    !value ||
+    typeof value !== "object" ||
+    (Object.getPrototypeOf(value) !== Object.prototype &&
+      Object.getPrototypeOf(value) !== null &&
+      !Array.isArray(value))
+  )
+    return value;
+  if (seen.has(value)) return seen.get(value);
+  const copy: any = Array.isArray(value)
+    ? []
+    : Object.create(Object.getPrototypeOf(value));
+  seen.set(value, copy);
+  for (const [key, item] of Object.entries(value))
+    Object.defineProperty(copy, key, {
+      value: cloneRuntimeValue(item, references, seen),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  return copy;
+}
+
+/** Conservative logical payload accounting, not a measurement of engine heap bytes. */
+export class StructuredDataBudget {
+  used=0;limitHits=0;
+  readonly perValueBytes=64*1024;
+  constructor(readonly limit:number) {
+    if(!Number.isSafeInteger(limit)||limit<1)throw new Error('Invalid structured data budget');
+  }
+  check(condition:boolean):void {if(!condition){this.limitHits++;throw new Error('Structured data resource limit exceeded');}}
+  measure(value:unknown,maxBytes=this.perValueBytes):number {
+    this.check(Number.isSafeInteger(maxBytes)&&maxBytes>0);
+    let bytes=0,entries=0;
+    const ancestors=new Set<object>();
+    const add=(count:number)=>{bytes+=count;this.check(bytes<=maxBytes);};
+    const text=(s:string)=>{this.check(s.length<=maxBytes-bytes);add(new TextEncoder().encode(s).byteLength);};
+    const walk=(v:unknown,depth:number):void=>{
+      this.check(depth<=24);
+      if(typeof v==='string'){add(16);text(v);return;}
+      if(v===null||v===undefined||typeof v==='boolean'||typeof v==='number'){add(8);return;}
+      if(v instanceof RBXInstance||v instanceof Vector3||v instanceof CFrame||v instanceof Color3||v instanceof UDim2||v instanceof EnumItem||v instanceof EnumType){add(64);return;}
+      if(typeof v!=='object'||(!Array.isArray(v)&&Object.getPrototypeOf(v)!==Object.prototype&&Object.getPrototypeOf(v)!==null))throw new Error('Unsupported structured runtime value');
+      this.check(!Array.isArray(v)||v.length<=4096);
+      this.check(!ancestors.has(v));ancestors.add(v);add(32);
+      for(const key in v)if(Object.prototype.hasOwnProperty.call(v,key)) {
+        this.check(++entries<=4096);add(32);text(key);
+        const property=Object.getOwnPropertyDescriptor(v,key)!;
+        if(!('value' in property))throw new Error('Structured runtime accessors are unsupported');
+        walk(property.value,depth+1);
+      }
+      ancestors.delete(v);
+    };
+    walk(value,0);return bytes;
+  }
+  ensure(bytes:number):void {this.check(Number.isSafeInteger(bytes)&&bytes>=0&&bytes<=this.limit-this.used);}
+  consume(bytes:number):void {this.ensure(bytes);this.used+=bytes;}
+  charge(value:unknown,maxBytes=this.perValueBytes):void {this.consume(this.measure(value,maxBytes));}
+}
+let structuredBudget:StructuredDataBudget|undefined;
+export const DESTROY_TREE_DEPTH_LIMIT=128;
+export const TREE_QUERY_NODE_LIMIT=4096;
+export const TREE_QUERY_NAME_BYTES=512*1024;
+
+/** Synchronous script-allocation scope. Editor/host construction is not charged. */
+export class InstanceCreationBudget {
+  used=0;
+  limitHits=0;
+  constructor(readonly limit:number) {
+    if(!Number.isSafeInteger(limit)||limit<1)throw new Error('Invalid instance creation budget');
+  }
+  ensure(count:number):void {
+    if(count>this.limit-this.used){this.limitHits++;throw new Error('Instance allocation resource limit exceeded');}
+  }
+  consume():void {this.ensure(1);this.used++;}
+}
+let creationBudget:InstanceCreationBudget|undefined;
+export function withInstanceCreationBudget<T>(budget:InstanceCreationBudget,operation:()=>T,dataBudget?:StructuredDataBudget):T {
+  const previous=creationBudget,previousData=structuredBudget;creationBudget=budget;structuredBudget=dataBudget;
+  try{return operation();}finally{creationBudget=previous;structuredBudget=previousData;}
+}
+
+const characterOwners=new WeakMap<Model,Player>();
 export class RBXInstance {
   readonly Id: string;
   readonly ClassName: string;
@@ -107,8 +209,8 @@ export class RBXInstance {
   private _archivable = true;
   private _destroyed = false;
   private _parentLocked = false;
-  private _propertySignals = new Map<string, Signal<[any]>>();
-  private _attributeSignals = new Map<string, Signal<[any]>>();
+  private _propertySignals = new Map<string, Signal<[]>>();
+  private _attributeSignals = new Map<string, Signal<[]>>();
   private _attributes = new Map<string, unknown>();
 
   /** Fired when a child is added to this instance. */
@@ -116,7 +218,7 @@ export class RBXInstance {
   /** Fired when a child is removed from this instance. */
   readonly ChildRemoved = new Signal<[child: RBXInstance]>();
   /** Fired when a property changes; receives the property name. */
-  readonly Changed = new Signal<[propertyName: string]>();
+  readonly Changed = new Signal<[propertyName: any]>();
   /** Fired right before the instance is destroyed. */
   readonly Destroying = new Signal<[]>();
   /** Fired when an attribute changes; receives the attribute name. */
@@ -143,7 +245,9 @@ export class RBXInstance {
     return this._parent;
   }
 
+  private _notifyingPlayerRemoval=false;
   set Parent(value: RBXInstance | null) {
+    if(this._notifyingPlayerRemoval)return;
     if (value === this._parent) return;
 
     if (this._parentLocked) {
@@ -153,16 +257,25 @@ export class RBXInstance {
       return;
     }
 
+    if (value && value.IsDestroyed())
+      throw new Error("Cannot parent to a destroyed Instance");
     if (value === this) {
       throw new Error("An Instance cannot be parented to itself");
     }
 
     if (value && value.IsDescendantOf(this)) {
-      throw new Error("An Instance cannot be parented to one of its descendants");
+      throw new Error(
+        "An Instance cannot be parented to one of its descendants",
+      );
     }
 
     const oldParent = this._parent;
+    if(structuredBudget){
+      structuredBudget.check(!oldParent||oldParent._children.length<=TREE_QUERY_NODE_LIMIT);
+      structuredBudget.check(!value||value._children.length<TREE_QUERY_NODE_LIMIT);
+    }
 
+    if(oldParent instanceof Players&&this instanceof Player){this._notifyingPlayerRemoval=true;try{oldParent.PlayerRemoving.Fire(this);}finally{this._notifyingPlayerRemoval=false;}}
     if (oldParent) {
       const index = oldParent._children.indexOf(this);
       if (index !== -1) oldParent._children.splice(index, 1);
@@ -188,98 +301,94 @@ export class RBXInstance {
     this._firePropertyChanged("Archivable", value, oldValue);
   }
 
+  /** Internal host preflight, hidden from the Lua bridge by its underscore prefix. */
+  _assertTreeLimits(maxNodes:number,maxDepth:number):void {
+    if(!Number.isSafeInteger(maxNodes)||maxNodes<1||!Number.isSafeInteger(maxDepth)||maxDepth<0)throw new Error('Invalid hierarchy limits');
+    let count=1;
+    const stack=[{node:this as RBXInstance,index:0}];
+    while(stack.length){
+      const frame=stack[stack.length-1];
+      if(frame.index===frame.node._children.length){stack.pop();continue;}
+      const child=frame.node._children[frame.index++];
+      if(++count>maxNodes||stack.length>maxDepth)throw new Error('Hierarchy resource limit exceeded');
+      stack.push({node:child,index:0});
+    }
+  }
+
   /** Returns the direct children of this instance. */
   GetChildren(): RBXInstance[] {
+    structuredBudget?.check(this._children.length<=TREE_QUERY_NODE_LIMIT);
     return this._children.slice();
   }
 
-  /** Returns every descendant (children, grandchildren, ...). */
+  /** Preorder traversal without recursion or a width-sized work queue. */
   GetDescendants(): RBXInstance[] {
     const descendants: RBXInstance[] = [];
-    const visit = (node: RBXInstance): void => {
-      for (const child of node._children) {
-        descendants.push(child);
-        visit(child);
-      }
-    };
-    visit(this);
+    const stack=[{node:this as RBXInstance,index:0}];
+    while(stack.length) {
+      const frame=stack[stack.length-1];
+      if(frame.index===frame.node._children.length){stack.pop();continue;}
+      const child=frame.node._children[frame.index++];
+      structuredBudget?.check(descendants.length<TREE_QUERY_NODE_LIMIT);
+      descendants.push(child);stack.push({node:child,index:0});
+    }
     return descendants;
   }
 
-  FindFirstChild(name: string, recursive = false): RBXInstance | undefined {
-    if (!name) return undefined;
-
-    if (name.includes(".")) {
-      const segments = name.split(".").filter((segment) => segment.length > 0);
-      let current: RBXInstance | undefined = this;
-      for (const segment of segments) {
-        current = current?.FindFirstChild(segment, false);
-        if (!current) return undefined;
-      }
-      return current;
+  /** Preserve direct-child-first search at each subtree, with bounded work. */
+  private _findChild(predicate:(child:RBXInstance)=>boolean,recursive:boolean):RBXInstance|undefined {
+    let visited=0;
+    const inspect=(node:RBXInstance):RBXInstance|undefined=>{
+      for(const child of node._children){structuredBudget?.check(++visited<=TREE_QUERY_NODE_LIMIT);if(predicate(child))return child;}
+      return undefined;
+    };
+    const direct=inspect(this);if(direct||!recursive)return direct;
+    const stack=[{node:this as RBXInstance,index:0}];
+    while(stack.length){
+      const frame=stack[stack.length-1];
+      if(frame.index===frame.node._children.length){stack.pop();continue;}
+      const child=frame.node._children[frame.index++];
+      const found=inspect(child);if(found)return found;
+      stack.push({node:child,index:0});
     }
-
-    for (const child of this._children) {
-      if (child.Name === name) return child;
-    }
-
-    if (recursive) {
-      for (const child of this._children) {
-        const found = child.FindFirstChild(name, true);
-        if (found) return found;
-      }
-    }
-
     return undefined;
   }
 
-  FindFirstChildOfClass(className: string): RBXInstance | undefined {
-    return this._children.find((child) => child.ClassName === className);
+  FindFirstChild(name: string, recursive = false): RBXInstance | undefined {
+    if (typeof name !== "string") throw new Error("Child name must be a string");
+    return this._findChild(child=>child.Name===name,recursive);
   }
 
-  FindFirstChildWhichIsA(
-    className: string,
-    recursive = false,
-  ): RBXInstance | undefined {
-    for (const child of this._children) {
-      if (child.IsA(className)) return child;
-    }
+  FindFirstChildOfClass(className: string): RBXInstance | undefined {
+    return this._findChild(child=>child.ClassName===className,false);
+  }
 
-    if (recursive) {
-      for (const child of this._children) {
-        const found = child.FindFirstChildWhichIsA(className, true);
-        if (found) return found;
-      }
-    }
+  FindFirstChildWhichIsA(className: string,recursive=false): RBXInstance | undefined {
+    return this._findChild(child=>child.IsA(className),recursive);
+  }
 
+  /** Shared bounded ancestor scan; host/editor callers remain unrestricted. */
+  private _findAncestor(predicate:(node:RBXInstance)=>boolean,includeSelf=false):RBXInstance|undefined {
+    let current:RBXInstance|null=includeSelf?this:this._parent;
+    let visited=0;
+    while(current){
+      structuredBudget?.check(++visited<=TREE_QUERY_NODE_LIMIT);
+      if(predicate(current))return current;
+      current=current._parent;
+    }
     return undefined;
   }
 
   FindFirstAncestor(name: string): RBXInstance | undefined {
-    let current = this._parent;
-    while (current) {
-      if (current.Name === name) return current;
-      current = current._parent;
-    }
-    return undefined;
+    return this._findAncestor(node=>node.Name===name);
   }
 
   FindFirstAncestorOfClass(className: string): RBXInstance | undefined {
-    let current = this._parent;
-    while (current) {
-      if (current.ClassName === className) return current;
-      current = current._parent;
-    }
-    return undefined;
+    return this._findAncestor(node=>node.ClassName===className);
   }
 
   FindFirstAncestorWhichIsA(className: string): RBXInstance | undefined {
-    let current = this._parent;
-    while (current) {
-      if (current.IsA(className)) return current;
-      current = current._parent;
-    }
-    return undefined;
+    return this._findAncestor(node=>node.IsA(className));
   }
 
   /**
@@ -289,7 +398,16 @@ export class RBXInstance {
    * @param timeout Timeout in seconds, matching Roblox. Resolves with
    *   `undefined` if the child does not appear in time.
    */
-  WaitForChild(name: string, timeout?: number): Promise<RBXInstance | undefined> {
+  WaitForChild(
+    name: string,
+    timeout?: number,
+  ): Promise<RBXInstance | undefined> {
+    if (
+      typeof name !== "string" ||
+      !name.length ||
+      (name.includes(".") && name.split(".").some((segment) => !segment))
+    )
+      throw new Error("Invalid child path");
     if (name.includes(".")) {
       const segments = name.split(".").filter((segment) => segment.length > 0);
       const [first, ...rest] = segments;
@@ -330,18 +448,16 @@ export class RBXInstance {
       destroyingConnection = this.Destroying.Connect(() => finish(undefined));
 
       if (timeout !== undefined && Number.isFinite(timeout)) {
-        timer = setTimeout(() => finish(undefined), Math.max(0, timeout * 1000));
+        timer = setTimeout(
+          () => finish(undefined),
+          Math.max(0, timeout * 1000),
+        );
       }
     });
   }
 
   IsDescendantOf(ancestor: RBXInstance): boolean {
-    let current = this._parent;
-    while (current) {
-      if (current === ancestor) return true;
-      current = current._parent;
-    }
-    return false;
+    return this._findAncestor(node=>node===ancestor)!==undefined;
   }
 
   IsAncestorOf(descendant: RBXInstance): boolean {
@@ -369,15 +485,81 @@ export class RBXInstance {
    */
   Clone(): this | null {
     if (!this.Archivable) return null;
-
-    const clone = createInstance(this.ClassName) as this;
-    this._copyPropertiesTo(clone);
-
-    for (const child of this._children) {
-      const childClone = child.Clone();
-      if (childClone) childClone.Parent = clone;
+    if(creationBudget||structuredBudget) {
+      let count=0,dataBytes=0,inspectedChildren=0;
+      const stack:{node:RBXInstance;depth:number}[]=[{node:this,depth:1}];
+      while(stack.length) {
+        const {node,depth}=stack.pop()!;
+        structuredBudget?.check(depth<=DESTROY_TREE_DEPTH_LIMIT);
+        if(!node.Archivable)continue;
+        creationBudget?.ensure(++count);
+        structuredBudget?.check(count<=TREE_QUERY_NODE_LIMIT);
+        if(structuredBudget) {
+          let attributeBytes=32;
+          for(const [key,value]of node._attributes) {
+            attributeBytes+=structuredBudget.measure([key,value]);
+            structuredBudget.check(attributeBytes<=structuredBudget.perValueBytes);
+          }
+          dataBytes+=attributeBytes;
+          const properties=new Set<string>();
+          for(let proto=Object.getPrototypeOf(node);proto&&proto!==Object.prototype;proto=Object.getPrototypeOf(proto))
+            for(const [key,descriptor]of Object.entries(Object.getOwnPropertyDescriptors(proto)))if(descriptor.get&&descriptor.set&&key!=='Parent')properties.add(key);
+          for(const key of properties){const value=(node as unknown as Record<string,unknown>)[key];dataBytes+=structuredBudget.measure(value,key==='Source'?256*1024+32:structuredBudget.perValueBytes);}
+          structuredBudget.ensure(dataBytes);
+        }
+        for(const child of node._children){
+          structuredBudget?.check(++inspectedChildren<=TREE_QUERY_NODE_LIMIT);
+          if(child.Archivable){creationBudget?.ensure(count+stack.length+1);structuredBudget?.check(count+stack.length+1<=TREE_QUERY_NODE_LIMIT);stack.push({node:child,depth:depth+1});}
+        }
+      }
+      structuredBudget?.consume(dataBytes);
     }
 
+    const copies = new Map<RBXInstance, RBXInstance>();
+    const copyNode = (node: RBXInstance): RBXInstance => {
+      const copy = createInstance(node.ClassName);
+      copies.set(node, copy);
+      node._copyPropertiesTo(copy as typeof node);
+      for (const child of node._children)
+        if (child.Archivable) copyNode(child).Parent = copy;
+      return copy;
+    };
+    const clone = copyNode(this) as this;
+    for (const [original, copy] of copies) {
+      const keys = new Set<string>();
+      for (
+        let proto = Object.getPrototypeOf(original);
+        proto && proto !== Object.prototype;
+        proto = Object.getPrototypeOf(proto)
+      )
+        for (const [key, d] of Object.entries(
+          Object.getOwnPropertyDescriptors(proto),
+        ))
+          if (d.get && d.set && key !== "Parent") keys.add(key);
+      for (const key of [...keys].sort(
+        (a, b) => Number(b === "MaxHealth") - Number(a === "MaxHealth"),
+      ))
+        (copy as unknown as Record<string, unknown>)[key] = cloneRuntimeValue(
+          (original as unknown as Record<string, unknown>)[key],
+          copies,
+        );
+      copy._attributes = new Map(
+        [...original._attributes].map(([key, value]) => [
+          key,
+          cloneRuntimeValue(value, copies),
+        ]),
+      );
+      // References within the cloned subtree must point to cloned instances.
+      for (const key of Object.keys(original)) {
+        const value = (original as unknown as Record<string, unknown>)[key];
+        if (
+          value instanceof RBXInstance &&
+          key !== "_parent" &&
+          copies.has(value)
+        )
+          (copy as unknown as Record<string, unknown>)[key] = copies.get(value);
+      }
+    }
     return clone;
   }
 
@@ -387,6 +569,22 @@ export class RBXInstance {
    */
   Destroy(): void {
     if (this._destroyed) return;
+    // Validate before the first flag/event. Execution below retains existing
+    // synchronous event ordering; this is not a transaction against callbacks.
+    if(structuredBudget){
+      structuredBudget.check(!this._parent||this._parent._children.length<=TREE_QUERY_NODE_LIMIT);
+      let count=1;
+      const stack=[{node:this as RBXInstance,index:0}];
+      while(stack.length){
+        const frame=stack[stack.length-1];
+        if(frame.index===frame.node._children.length){stack.pop();continue;}
+        const child=frame.node._children[frame.index++];
+        structuredBudget.check(++count<=TREE_QUERY_NODE_LIMIT&&stack.length<DESTROY_TREE_DEPTH_LIMIT);
+        stack.push({node:child,index:0});
+      }
+    }
+    if(this instanceof Player&&this.Character){this.Character.Destroy();if(this._destroyed)return;}
+    if(this instanceof Model){const owner=characterOwners.get(this);if(owner?.Character===this)owner.Character=null;if(this._destroyed)return;}
     this._destroyed = true;
 
     this.Destroying.Fire();
@@ -428,36 +626,38 @@ export class RBXInstance {
   /** Returns a Roblox-style full name, e.g. "Workspace.Model.Part". */
   GetFullName(): string {
     const names: string[] = [];
+    let bytes=16;
     let current: RBXInstance | null = this;
 
     while (current) {
       // The DataModel root is not part of Roblox's GetFullName() output.
       if (current.Parent === null && current.ClassName === "DataModel") break;
-      names.unshift(current.Name);
+      if(structuredBudget){
+        structuredBudget.check(names.length<TREE_QUERY_NODE_LIMIT&&current.Name.length<=TREE_QUERY_NAME_BYTES-bytes);
+        bytes+=new TextEncoder().encode(current.Name).byteLength+(names.length?1:0);
+        structuredBudget.check(bytes<=TREE_QUERY_NAME_BYTES);
+      }
+      names.push(current.Name);
       current = current.Parent;
     }
 
     if (names.length === 0) return this.Name;
-    return names.join(".");
+    return names.reverse().join(".");
   }
 
   /** Returns the DataModel this instance belongs to, if any. */
   GetDataModel(): DataModel | null {
-    let current: RBXInstance | null = this;
-    while (current) {
-      if (current instanceof DataModel) return current;
-      current = current.Parent;
-    }
-    return null;
+    return (this._findAncestor(node=>node instanceof DataModel,true) as DataModel|undefined)??null;
   }
 
-  GetPropertyChangedSignal<T = any>(propertyName: string): Signal<[T]> {
+  GetPropertyChangedSignal(propertyName: string): Signal<[]> {
     let signal = this._propertySignals.get(propertyName);
     if (!signal) {
-      signal = new Signal<[any]>();
+      if(structuredBudget){structuredBudget.check(typeof propertyName==='string'&&propertyName.length<=128&&new TextEncoder().encode(propertyName).byteLength<=128&&this._propertySignals.size<128);structuredBudget.charge(propertyName);}
+      signal = new Signal<[]>();
       this._propertySignals.set(propertyName, signal);
     }
-    return signal as Signal<[T]>;
+    return signal;
   }
 
   GetAttribute(name: string): unknown {
@@ -471,25 +671,36 @@ export class RBXInstance {
     if (value === undefined) {
       this._attributes.delete(name);
     } else {
+      if(structuredBudget) {
+        structuredBudget.check(typeof name==='string'&&name.length<=128&&new TextEncoder().encode(name).byteLength<=128);
+        structuredBudget.check(this._attributes.has(name)||this._attributes.size<128);
+        structuredBudget.charge([name,value]);
+      }
       this._attributes.set(name, value);
     }
 
     const signal = this._attributeSignals.get(name);
-    if (signal) signal.Fire(value);
+    if (signal) signal.Fire();
     this.AttributeChanged.Fire(name);
   }
 
+  _assertAttributeCount(maxEntries:number):void {
+    if(this._attributes.size>maxEntries)throw new Error('Attribute map resource limit exceeded');
+  }
+
   GetAttributes(): Record<string, unknown> {
+    structuredBudget?.check(this._attributes.size<=128);
     return Object.fromEntries(this._attributes);
   }
 
-  GetAttributeChangedSignal<T = any>(name: string): Signal<[T]> {
+  GetAttributeChangedSignal(name: string): Signal<[]> {
     let signal = this._attributeSignals.get(name);
     if (!signal) {
-      signal = new Signal<[any]>();
+      if(structuredBudget){structuredBudget.check(typeof name==='string'&&name.length<=128&&new TextEncoder().encode(name).byteLength<=128&&this._attributeSignals.size<128);structuredBudget.charge(name);}
+      signal = new Signal<[]>();
       this._attributeSignals.set(name, signal);
     }
-    return signal as Signal<[T]>;
+    return signal;
   }
 
   /** Copies serializable properties onto a freshly created clone. */
@@ -505,9 +716,11 @@ export class RBXInstance {
     oldValue: unknown,
   ): void {
     if (Object.is(oldValue, newValue)) return;
-    this.Changed.Fire(propertyName);
+    if (this instanceof ValueBase) {
+      if (propertyName === "Value") this.Changed.Fire(newValue);
+    } else this.Changed.Fire(propertyName);
     const signal = this._propertySignals.get(propertyName);
-    if (signal) signal.Fire(newValue);
+    if (signal) signal.Fire();
   }
 }
 
@@ -597,7 +810,14 @@ export class Workspace extends RBXInstance {
 
 export class Players extends RBXInstance {
   readonly PlayerAdded = new Signal<[player: Player]>();
-  readonly PlayerRemoved = new Signal<[player: Player]>();
+  readonly PlayerRemoving = new Signal<[player: Player]>();
+  readonly PlayerRemoved = this.PlayerRemoving;
+  private _characterAutoLoads=true;
+  private _respawnTime=5;
+  get CharacterAutoLoads():boolean{return this._characterAutoLoads;}
+  set CharacterAutoLoads(value:boolean){if(typeof value!=="boolean")throw new Error("CharacterAutoLoads must be boolean");const old=this._characterAutoLoads;this._characterAutoLoads=value;if(old!==value)this._firePropertyChanged("CharacterAutoLoads",value,old);}
+  get RespawnTime():number{return this._respawnTime;}
+  set RespawnTime(value:number){if(!Number.isFinite(value)||value<0||value>60)throw new Error("RespawnTime must be 0..60 seconds");const old=this._respawnTime;this._respawnTime=value;if(old!==value)this._firePropertyChanged("RespawnTime",value,old);}
 
   private _localPlayer: Player | null = null;
 
@@ -607,9 +827,7 @@ export class Players extends RBXInstance {
     this.ChildAdded.Connect((child) => {
       if (child.IsA("Player")) this.PlayerAdded.Fire(child as Player);
     });
-    this.ChildRemoved.Connect((child) => {
-      if (child.IsA("Player")) this.PlayerRemoved.Fire(child as Player);
-    });
+
   }
 
   get LocalPlayer(): Player | null {
@@ -624,17 +842,19 @@ export class Players extends RBXInstance {
   }
 
   GetPlayers(): Player[] {
-    return this.GetChildren().filter((child): child is Player => child.IsA("Player"));
+    return this.GetChildren().filter((child): child is Player =>
+      child.IsA("Player"),
+    );
   }
 
   GetPlayerFromCharacter(character: RBXInstance): Player | undefined {
-    return this.GetPlayers().find(player => player.Character === character);
+    return this.GetPlayers().find((player) => player.Character === character);
   }
 
   CreateLocalPlayer(userId: number): Player {
     if (this._localPlayer) return this._localPlayer;
 
-    const player = new Player();
+    const player = createInstance("Player") as Player;
     player.UserId = userId;
     player.Name = `Player${userId}`;
     this._localPlayer = player;
@@ -643,12 +863,16 @@ export class Players extends RBXInstance {
   }
 }
 
+const characterLoaders=new WeakMap<Player,()=>Model>();
+export function attachCharacterLoader(player:Player,load?:()=>Model):void{if(load)characterLoaders.set(player,load);else characterLoaders.delete(player);}
 export class Player extends RBXInstance {
   readonly CharacterAdded = new Signal<[character: Model]>();
-  readonly CharacterRemoved = new Signal<[character: Model]>();
+  readonly CharacterRemoving = new Signal<[character: Model]>();
+  readonly CharacterRemoved = this.CharacterRemoving;
 
   private _userId = 0;
   private _character: Model | null = null;
+  private _changingCharacter=false;
 
   constructor() {
     super("Player");
@@ -673,17 +897,22 @@ export class Player extends RBXInstance {
   set Character(value: Model | null) {
     const oldValue = this._character;
     if (oldValue === value) return;
+    if(this._changingCharacter)throw new Error("Reentrant Character assignment is not supported");
+    if(value!==null&&!(value instanceof Model))throw new Error("Character must be a Model or null");
+    if(value&&(value.IsDestroyed()||characterOwners.has(value)&&characterOwners.get(value)!==this))throw new Error("Character model is destroyed or already owned");
+    this._changingCharacter=true;
+    if(oldValue)characterOwners.delete(oldValue);
+    try{if (oldValue) this.CharacterRemoving.Fire(oldValue);
     this._character = value;
-    if (oldValue) this.CharacterRemoved.Fire(oldValue);
+    if(value)characterOwners.set(value,this);
     if (value) this.CharacterAdded.Fire(value);
     this._firePropertyChanged("Character", value, oldValue);
+    }finally{this._changingCharacter=false;}
   }
 
+  LoadCharacterAsync():Model {return this.LoadCharacter();}
   LoadCharacter(): Model {
-    const character = new Model();
-    character.Name = this.Name;
-    this.Character = character;
-    return character;
+    const load=characterLoaders.get(this);if(!load||this.IsDestroyed())throw new Error('Character loading requires an active supported Playtest player');return load();
   }
 }
 
@@ -715,8 +944,8 @@ export class Model extends RBXInstance {
   }
 
   GetBoundingBox(): ModelBoundingBox {
-    const parts = this.GetDescendants().filter((descendant): descendant is BasePart =>
-      descendant.IsA("BasePart"),
+    const parts = this.GetDescendants().filter(
+      (descendant): descendant is BasePart => descendant.IsA("BasePart"),
     );
 
     if (this._primaryPart && !parts.includes(this._primaryPart)) {
@@ -876,12 +1105,15 @@ export abstract class BasePart extends RBXInstance {
   set Position(value: Vector3) {
     const oldCFrame = this._cframe;
     if (vectorEquals(oldCFrame.Position, value)) return;
-    this.CFrame = new CFrame(value, oldCFrame.Rotation);
+    const components=oldCFrame.GetComponents();components.splice(0,3,value.X,value.Y,value.Z);
+    this.CFrame = CFrame.fromComponents(components);
     this._firePropertyChanged("Position", value, oldCFrame.Position);
   }
 
   /** Roblox's Rotation property is expressed in degrees; CFrame uses radians. */
-  get Rotation(): Vector3 { return this.CFrame.Rotation.mul(180 / Math.PI); }
+  get Rotation(): Vector3 {
+    return this.CFrame.Rotation.mul(180 / Math.PI);
+  }
   set Rotation(value: Vector3) {
     const old = this.Rotation;
     this.CFrame = new CFrame(this.Position, value.mul(Math.PI / 180));
@@ -1369,11 +1601,17 @@ export interface RemoteEventTransport {
   fireAllClients(remote: RemoteEvent, args: unknown[]): void;
 }
 const remoteTransports = new WeakMap<DataModel, RemoteEventTransport>();
-export function attachRemoteTransport(game: DataModel, transport?: RemoteEventTransport): void {
-  if (transport) remoteTransports.set(game, transport); else remoteTransports.delete(game);
+export function attachRemoteTransport(
+  game: DataModel,
+  transport?: RemoteEventTransport,
+): void {
+  if (transport) remoteTransports.set(game, transport);
+  else remoteTransports.delete(game);
 }
 export class RemoteEvent extends RBXInstance {
-  readonly OnServerEvent = new Signal<[player: Player | null, ...args: any[]]>();
+  readonly OnServerEvent = new Signal<
+    [player: Player | null, ...args: any[]]
+  >();
   readonly OnClientEvent = new Signal<[...args: any[]]>();
 
   constructor(className = "RemoteEvent") {
@@ -1386,24 +1624,37 @@ export class RemoteEvent extends RBXInstance {
    * would travel over the wire.
    */
   FireServer(...args: any[]): void {
-    const transport = this.GetDataModel() && remoteTransports.get(this.GetDataModel()!);
-    if (transport) { transport.fireServer(this, args); return; }
+    const transport =
+      this.GetDataModel() && remoteTransports.get(this.GetDataModel()!);
+    if (transport) {
+      transport.fireServer(this, args);
+      return;
+    }
     const player = this._getPlayers()?.LocalPlayer ?? null;
+    if(!player||player.IsDestroyed())throw new Error("FireServer requires an actual local sender Player");
     this.OnServerEvent.Fire(player, ...args);
   }
 
   /** Delivers to the local client when it matches LocalPlayer. */
   FireClient(player: Player, ...args: any[]): void {
-    const transport = this.GetDataModel() && remoteTransports.get(this.GetDataModel()!);
-    if (transport) { transport.fireClient(this, player, args); return; }
+    const transport =
+      this.GetDataModel() && remoteTransports.get(this.GetDataModel()!);
+    if (transport) {
+      transport.fireClient(this, player, args);
+      return;
+    }
     const localPlayer = this._getPlayers()?.LocalPlayer ?? null;
     if (localPlayer && player !== localPlayer) return;
     this.OnClientEvent.Fire(...args);
   }
 
   FireAllClients(...args: any[]): void {
-    const transport = this.GetDataModel() && remoteTransports.get(this.GetDataModel()!);
-    if (transport) { transport.fireAllClients(this, args); return; }
+    const transport =
+      this.GetDataModel() && remoteTransports.get(this.GetDataModel()!);
+    if (transport) {
+      transport.fireAllClients(this, args);
+      return;
+    }
     this.OnClientEvent.Fire(...args);
   }
 
@@ -1436,7 +1687,7 @@ export class IntValue extends ValueBase {
 
   set Value(value: number) {
     if (!Number.isFinite(value)) return;
-    const integer = Math.trunc(value);
+    const integer = (value < 0 ? -Math.round(-value) : Math.round(value)) || 0;
     const oldValue = this._value;
     if (oldValue === integer) return;
     this._value = integer;
@@ -1554,6 +1805,7 @@ export function createInstance(className: string): RBXInstance {
   if (!constructor) {
     throw new Error(`Unable to create an Instance of type "${className}"`);
   }
+  creationBudget?.consume();
   return new constructor();
 }
 

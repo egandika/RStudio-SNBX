@@ -10,6 +10,8 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { agentBridgePlugin } from "../server/mcpServer";
 process.env.SBOX_AGENT_TOKEN = "test-only-ephemeral-agent-token";
+process.env.SBOX_STUDIO_MCP_ENABLED = "1";
+process.env.SBOX_STUDIO_MCP_CONFIG = JSON.stringify({command:process.execPath,args:[resolve('tests/fixtures/nativeMcp.mjs')]});
 const vite = await createServer({
   configFile: false,
   root: process.cwd(),
@@ -38,12 +40,44 @@ try {
     ).status,
     403,
   );
+  const discovery=await (await fetch(`${base}/api/agent`,{headers})).json();
+  assert.equal(discovery.nativeStudio.state,'disconnected');
+  const native = async (args:Record<string,unknown>) => {
+    const response=await fetch(`${base}/api/agent/sbox_native_studio`,{method:'POST',headers,body:JSON.stringify(args)});
+    return {status:response.status,data:await response.json()};
+  };
+  // No browser is connected yet: native requests must not enter browser routing.
+  assert.equal((await native({action:'status'})).data.result.target,'roblox-studio');
+  assert.equal((await native({action:'call'})).status,400);
+  const connectedNative=(await native({action:'connect'})).data.result;
+  assert.equal(connectedNative.state,'ready');
+  const nativeIdentity={connectionId:connectedNative.connectionId,catalogRevision:connectedNative.catalogRevision};
+  const nativeResult=await native({action:'call',...nativeIdentity,tool:'execute_luau',context:{target:'roblox-studio',studioId:'studio-A',datamodel:'edit'},parameters:{code:'print(1)'},acknowledgeMutation:true});
+  assert.equal(nativeResult.data.result.status,'returned');
+  assert.equal(nativeResult.data.result.nativeStudioVerified,false);
+  await native({action:'disconnect'});
+  assert.equal(discovery.capabilities.execution.safeForUntrustedCode,false);
+  assert.equal(discovery.capabilities.execution.terminableWorker,false);
+  assert.equal(discovery.capabilities.verification.staticPassImpliesGameplayPass,false);
+  assert.equal(discovery.capabilities.limits.luaMemoryBytes,32*1024*1024);
   assert.equal((await fetch(`${base}/api/agent/browser-config`)).status, 403);
   const config = await (
     await fetch(`${base}/api/agent/browser-config`, {
       headers: { "X-Sbox-Browser": "1", "Sec-Fetch-Site": "same-origin" },
     })
   ).json();
+  const analyzeResponse = await fetch(`${base}/api/agent/sbox_analyze_script`, {
+    method: "POST", headers, body: JSON.stringify({ source: '--!strict\nlocal x: number = "bad"\nprint(x)' }),
+  });
+  assert.equal(analyzeResponse.status, 200);
+  const analyzed = (await analyzeResponse.json()).result;
+  assert.ok(["fail", "unavailable"].includes(analyzed.status), JSON.stringify(analyzed));
+  assert.equal(analyzed.robloxApiTypes, analyzed.status === "unavailable" ? "unverified" : "pinned");
+  const browserHeaders = { "X-Sbox-Browser": "1", "Sec-Fetch-Site": "same-origin", Authorization: `Bearer ${config.token}`, "Content-Type": "application/json" };
+  assert.equal((await fetch(`${base}/api/agent/sbox_analyze_script`, { method: "POST", headers: browserHeaders, body: JSON.stringify({ source: "print(1)" }) })).status, 200);
+  assert.equal((await fetch(`${base}/api/agent/sbox_get_tree`, { method: "POST", headers: browserHeaders, body: "{}" })).status, 401);
+  assert.equal((await fetch(`${base}/api/agent/sbox_native_studio`,{method:'POST',headers:browserHeaders,body:JSON.stringify({action:'connect'})})).status,401);
+  assert.equal((await fetch(`${base}/api/agent/sbox_analyze_script`, { method: "POST", headers: { ...browserHeaders, Origin: "https://evil.example" }, body: "{}" })).status, 403);
   const browser = async (id: string) => {
     const socket = new WebSocket(
       `${base.replace("http", "ws")}/sbox-ws?token=${config.token}`,
@@ -66,7 +100,9 @@ try {
             m.tool === "sbox_export_rbxlx"
               ? {
                   xml: '<?xml version="1.0"?><roblox version="4"/>',
-                  rojo: { files: {} },
+                  rojo: { files: {},report:{lossless:true,issues:[]} },
+                  report:{format:'rbxlx',lossless:true,issues:[],nativeStudioVerified:false},
+                  project:{version:1,savedAt:0,root:{id:'r',className:'DataModel',properties:{Name:'game',Archivable:true},attributes:{},children:[]}},
                 }
               : { browser: id, tool: m.tool },
         }),
@@ -85,13 +121,16 @@ try {
     return { status: response.status, data: await response.json() };
   };
   assert.equal((await call("sbox_get_tree")).data.result.browser, "first");
+  const reportOnly=await call('sbox_export_rbxlx',{reportOnly:true});assert.equal(reportOnly.status,200);assert.equal(reportOnly.data.result.path,undefined);assert.equal(reportOnly.data.result.report.lossless,true);
   const exported = await call("sbox_export_rbxlx", {
     filename: "test-agent.rbxlx",
     includeRojo: true,
     includeXml: true,
   });
   assert.equal(exported.status, 200);
-  files.push(exported.data.result.path, exported.data.result.rojoPath);
+  files.push(exported.data.result.path, exported.data.result.rojoPath,exported.data.result.projectPath,exported.data.result.reportPath);
+  assert.equal(JSON.parse(await readFile(exported.data.result.projectPath,'utf8')).version,1);
+  assert.equal(JSON.parse(await readFile(exported.data.result.reportPath,'utf8')).report.lossless,true);
   assert.ok(
     (await readFile(exported.data.result.path, "utf8")).includes("<roblox"),
   );
@@ -119,7 +158,12 @@ try {
       requestInit: { headers },
     }),
   );
-  assert.equal((await modern.listTools()).tools.length, 7);
+  assert.equal((await modern.listTools()).tools.length, 13);
+  const nativeMcp=await modern.callTool({name:'sbox_native_studio',arguments:{action:'status'}});
+  assert.ok(JSON.stringify(nativeMcp).includes('roblox-studio'));
+  const analysisTool = await modern.callTool({ name: "sbox_analyze_script", arguments: { source: "print(1)" } });
+  assert.ok(!analysisTool.isError);
+  assert.equal((analysisTool.structuredContent as { result: { scope: string } }).result.scope, "roblox-api");
   assert.ok(
     !(await modern.callTool({ name: "sbox_get_tree", arguments: {} })).isError,
   );
@@ -137,7 +181,7 @@ try {
       requestInit: { headers },
     }),
   );
-  assert.equal((await legacy.listTools()).tools.length, 7);
+  assert.equal((await legacy.listTools()).tools.length, 13);
   assert.ok(
     !(await legacy.callTool({ name: "sbox_get_tree", arguments: {} })).isError,
   );
@@ -154,10 +198,12 @@ try {
         ) as Record<string, string>),
         SBOX_AGENT_TOKEN: process.env.SBOX_AGENT_TOKEN!,
         SBOX_AGENT_URL: `${base}/api/agent`,
+        SBOX_BROWSER_ID: "first",
       },
     }),
   );
-  assert.equal((await stdio.listTools()).tools.length, 7);
+  assert.equal((await stdio.listTools()).tools.length, 13);
+  assert.ok(!(await stdio.callTool({name:'sbox_native_studio',arguments:{action:'status'}})).isError);
   assert.ok(
     !(await stdio.callTool({ name: "sbox_get_tree", arguments: {} })).isError,
   );

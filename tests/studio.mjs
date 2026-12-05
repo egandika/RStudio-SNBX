@@ -10,6 +10,7 @@ const sessions = [],
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 try {
   for (const file of [
+    "runtime/runtimeCapabilities",
     "runtime/datatypes",
     "runtime/instance",
     "runtime/gameTree",
@@ -17,6 +18,7 @@ try {
     "runtime/mockRobloxApi",
     "runtime/luaEngine",
     "storage/serialization",
+    "storage/rbxlxImport",
     "storage/projectDb",
     "storage/rbxlx",
     "exporter/toRbxlx",
@@ -48,6 +50,7 @@ try {
   const { createGameTree } = await load("runtime/gameTree");
   const { serializeProject, deserializeProject } = await load(
     "storage/serialization",
+    "storage/rbxlxImport",
   );
   const { saveProjectToIDB, loadProjectFromIDB } =
     await load("storage/projectDb");
@@ -73,6 +76,8 @@ try {
   const value = Instance.new("IntValue", model);
   value.Value = 40;
   const doc = serializeProject(tree.game);
+  const malformed=JSON.parse(JSON.stringify(doc));malformed.root.properties.Name=123;
+  assert.throws(()=>deserializeProject(malformed),/Invalid property type/);
   const restored = deserializeProject(JSON.parse(JSON.stringify(doc)));
   const restoredModel = restored.Workspace.FindFirstChildOfClass("Model");
   assert.equal(restoredModel.PrimaryPart.Id, part.Id);
@@ -99,7 +104,7 @@ try {
     loaded.Workspace.FindFirstChildOfClass("Model").PrimaryPart.Name,
     'Base & "plate"',
   );
-  const xml = exportRbxlx(loaded);
+  const xml = exportRbxlx(loaded,{allowLossy:true,includeNonArchivable:true});
   assert.ok(xml.includes('version="4"'));
   assert.ok(xml.includes("Base &amp; &quot;plate&quot;"));
   assert.ok(xml.includes("ProtectedString"));

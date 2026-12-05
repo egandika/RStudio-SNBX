@@ -1,3 +1,4 @@
+import { RUNTIME_CAPABILITIES } from "../runtime/runtimeCapabilities";
 import { CFrame, Color3, Enum, Vector3 } from "../runtime/datatypes";
 import {
   BasePart,
@@ -15,10 +16,11 @@ import {
 import { playtest, type PlaytestController } from "../runtime/playtest";
 import {
   serializeProject,
+  WORKER_SERIALIZATION_LIMITS,
   writableProperties,
   encodeValue,
 } from "../storage/serialization";
-import { rbxlxForAgent } from "../exporter/toRbxlx";
+import { inspectRbxlx,rbxlxForAgent } from "../exporter/toRbxlx";
 import { exportRojo } from "../exporter/rojoCompat";
 import type { StudioLog } from "../editor/OutputPanel";
 import type { AgentTool } from "../../shared/agentProtocol";
@@ -248,6 +250,9 @@ function summary(node: RBXInstance): unknown {
   };
 }
 export class AgentTools {
+  private liveWorker?: import("../runtime/liveWorkerSession").LiveWorkerSession;
+  private probe?: import("../runtime/isolatedPlaytest").IsolatedPlaytest;
+  private transactions?: import("../debug/editTransactions").EditTransactions;
   private botBusy = false;
   constructor(
     private context: AgentContext = {
@@ -265,9 +270,52 @@ export class AgentTools {
   ): Promise<unknown> {
     const { controller } = this.context;
     if (signal?.aborted) throw new Error("Request cancelled");
+    if(tool==='sbox_asset_audit'){const {auditProjectAssets}=await import('../assets/assetAudit');return auditProjectAssets(serializeProject(controller.editor,WORKER_SERIALIZATION_LIMITS));}
+    if(tool==='sbox_edit_transaction'){
+      const {browserLiveWorkerSession}=await import('../runtime/liveWorkerSession');
+      const {browserIsolatedPlaytest}=await import('../runtime/browserIsolatedPlaytest');
+      const assertEditable=()=>{if(controller.state!=='edit'||browserLiveWorkerSession.isRunning||browserIsolatedPlaytest.isRunning)throw new Error('Stop Play/Worker/probe before editor transactions');};
+      assertEditable();
+      if(!this.transactions){
+        const {EditTransactions}=await import('../debug/editTransactions');
+        const {PlaytestController}=await import('../runtime/playtest');
+        this.transactions??=new EditTransactions({editor:()=>controller.editor,assertEditable,replace:game=>{const old=controller.editor;controller.replaceEditor(game);try{old.Destroy();}catch{/* Swapping the accepted tree is authoritative; cleanup must not turn it into a failed commit. */}}},async(game,operation)=>{
+          if(operation.tool==='delete'){const node=findPath(game,operation.args.path);if(['Workspace','Players','ReplicatedStorage','ServerScriptService','StarterGui','StarterPlayer','StarterPlayerScripts'].includes(node.ClassName))throw new Error('Cannot delete a core service/container');node.Destroy();return;}
+          const detached=new PlaytestController(game);
+          const tools=new AgentTools({controller:detached,getLogs:()=>[],changed:()=>{},play:async()=>{throw new Error('Execution forbidden in edit transaction');},stop:()=>{}});
+          await tools.execute(operation.tool,operation.args);
+        });
+      }
+      return this.transactions.execute(args,signal);
+    }
+    if(tool==='sbox_debug_snapshot'){
+      const {debugSnapshot}=await import('../debug/snapshot');
+      if(args.target==='editor')return debugSnapshot(controller.editor,[],'emulator-editor',{state:controller.state,executed:false});
+      if(args.target==='legacy')return debugSnapshot(controller.game,controller.logs,'emulator-legacy',{state:controller.state,resources:controller.engine?.getResourceSnapshot()??null,multiplayer:controller.multiplayerDiagnostics()});
+      if(args.target==='interactive-worker'){
+        const {browserLiveWorkerSession}=await import('../runtime/liveWorkerSession');
+        if(!browserLiveWorkerSession.game)throw new Error('Interactive Worker has no snapshot');
+        return debugSnapshot(browserLiveWorkerSession.game,browserLiveWorkerSession.logs,'emulator-interactive-worker',{state:browserLiveWorkerSession.state,mirror:true,sessionId:browserLiveWorkerSession.sessionId,snapshotRevision:browserLiveWorkerSession.snapshotRevision,errorCount:browserLiveWorkerSession.errorCount,resources:browserLiveWorkerSession.resources});
+      }
+      throw new Error('Explicit debug target required: editor/legacy/interactive-worker; native tools use their separate backend');
+    }
+    if(tool==='sbox_run_scenario'){
+      const {browserIsolatedPlaytest}=await import('../runtime/browserIsolatedPlaytest');this.probe=browserIsolatedPlaytest;
+      if(args.action==='cancel'){browserIsolatedPlaytest.cancel();return {target:'emulator-scenario-worker',status:'cancel-requested',gameplayVerdict:'not-evaluated'};}
+      const {browserLiveWorkerSession}=await import('../runtime/liveWorkerSession');
+      if(controller.state!=='edit'||browserLiveWorkerSession.isRunning)throw new Error('Stop live Play/Worker before scenario');
+      const {executeScenario}=await import('../debug/scenarioReplay');
+      return executeScenario(browserIsolatedPlaytest,args,()=>serializeProject(controller.editor,WORKER_SERIALIZATION_LIMITS),signal);
+    }
+    if (tool === "sbox_native_studio") throw new Error("Native Studio requests require the host backend; emulator fallback is forbidden");
+    if (tool === "sbox_analyze_script")
+      throw new Error("Static analysis requires the server analyzer endpoint, not browser execution");
     if (tool === "sbox_get_tree")
       return {
         state: controller.state,
+        capabilities: RUNTIME_CAPABILITIES,
+        resources: controller.engine?.getResourceSnapshot() ?? null,
+        multiplayer:controller.multiplayerDiagnostics(),
         tree: summary(controller.game),
         document: serializeProject(controller.game),
         scripts: controller.game
@@ -284,9 +332,12 @@ export class AgentTools {
       };
     if (tool === "sbox_read_console") {
       const character = controller.character;
-      const stats = character?.player.FindFirstChild("leaderstats");
+      const stats = (character?.player??controller.game.Players.LocalPlayer)?.FindFirstChild("leaderstats");
       return {
         state: controller.state,
+        capabilities: RUNTIME_CAPABILITIES,
+        resources: controller.engine?.getResourceSnapshot() ?? null,
+        multiplayer:controller.multiplayerDiagnostics(),
         logs: this.context.getLogs(),
         position: character
           ? [
@@ -313,19 +364,51 @@ export class AgentTools {
         !["editor", "runtime"].includes(String(args.mode))
       )
         throw new Error("mode must be editor or runtime");
+      for(const key of ['allowLossy','reportOnly','includeRojo','includeXml'])if(args[key]!==undefined&&typeof args[key]!=='boolean')throw new Error(`${key} must be a boolean`);
       const root =
         args.mode === "runtime" ? controller.game : controller.editor;
+      if(args.reportOnly===true)return {report:inspectRbxlx(root),...(args.includeRojo?{rojoReport:exportRojo(root,{allowLossy:true}).report}:{})};
       return {
-        ...rbxlxForAgent(root),
-        ...(args.includeRojo ? { rojo: exportRojo(root) } : {}),
+        ...rbxlxForAgent(root,{allowLossy:args.allowLossy===true}),
+        ...(args.includeRojo ? { rojo: exportRojo(root,{allowLossy:args.allowLossy===true}) } : {}),
       };
     }
     if (tool === "sbox_playtest_control") {
-      if (args.action === "play") {
-        if (controller.state !== "playing") await this.context.play();
-      } else if (args.action === "stop") this.context.stop();
-      else throw new Error("action must be play or stop");
-      return { state: controller.state };
+      if(typeof args.action==='string'&&['play','worker_play','worker_stop','worker_status','worker_command'].includes(args.action)) {
+        const {browserLiveWorkerSession}=await import('../runtime/liveWorkerSession');
+        this.liveWorker=browserLiveWorkerSession;
+        if(args.action==='worker_play'||args.action==='play') {
+          const {browserIsolatedPlaytest}=await import('../runtime/browserIsolatedPlaytest');
+          if(controller.state!=='edit'||browserIsolatedPlaytest.isRunning)throw new Error('Stop legacy Play/probe before Interactive Worker');
+          this.liveWorker.start(serializeProject(controller.editor,WORKER_SERIALIZATION_LIMITS));
+        } else if(args.action==='worker_stop')this.liveWorker.stop();
+        else if(args.action==='worker_command')return this.liveWorker.command(args.command as import('../runtime/liveWorkerProtocol').LiveCommand);
+        return {target:"interactive-worker",sessionId:this.liveWorker.sessionId,revision:this.liveWorker.snapshotRevision,rootId:this.liveWorker.root?.Id??null,state:this.liveWorker.state,message:this.liveWorker.message,isolation:'dedicated-worker',verdict:'not-evaluated',safeForUntrustedCode:false,errorCount:this.liveWorker.errorCount,resources:this.liveWorker.resources,logs:this.liveWorker.logs,document:this.liveWorker.game?serializeProject(this.liveWorker.game,WORKER_SERIALIZATION_LIMITS):null};
+      }
+      if(args.action === "probe") {
+        if(controller.state!=="edit")throw new Error("Stop live Play before isolated probe");
+        const {browserIsolatedPlaytest}=await import("../runtime/browserIsolatedPlaytest");
+        if(controller.state!=="edit")throw new Error("Stop live Play before isolated probe");
+        const {browserLiveWorkerSession}=await import("../runtime/liveWorkerSession");
+        if(browserLiveWorkerSession.isRunning)throw new Error("Stop Interactive Worker before probe");
+        this.probe=browserIsolatedPlaytest;
+        if(args.durationMs!==undefined&&typeof args.durationMs!=="number")throw new Error("durationMs must be a number");
+        if(args.deadlineMs!==undefined&&typeof args.deadlineMs!=="number")throw new Error("deadlineMs must be a number");
+        return this.probe.run(serializeProject(controller.editor,WORKER_SERIALIZATION_LIMITS),{durationMs:args.durationMs as number|undefined,deadlineMs:args.deadlineMs as number|undefined,signal});
+      }
+      if(args.action === "cancel_probe"){const {browserIsolatedPlaytest}=await import("../runtime/browserIsolatedPlaytest");browserIsolatedPlaytest.cancel();return {status:"cancel-requested",verdict:"not-evaluated"};}
+      if (args.action === "legacy_play") {
+        if(this.liveWorker?.isRunning)throw new Error("Stop Interactive Worker before legacy Play");
+        if(this.probe?.isRunning)throw new Error("Wait for or cancel Worker Probe before live Play");
+        if (controller.state === "starting") await controller.play();
+        else if (controller.state !== "playing") await this.context.play();
+      } else if (args.action === "stop") {
+        const stoppingWorker=this.liveWorker?.isRunning;
+        this.probe?.cancel();this.liveWorker?.stop();this.context.stop();
+        if(stoppingWorker)return {target:'interactive-worker',state:this.liveWorker!.state,legacyState:controller.state,isolation:'dedicated-worker',verdict:'not-evaluated',safeForUntrustedCode:false};
+      }
+      else throw new Error("Unknown playtest action; use play/stop, legacy_play, probe/cancel_probe, or worker_play/worker_stop/worker_status/worker_command");
+      return { state: controller.state, capabilities:RUNTIME_CAPABILITIES, resources:controller.engine?.getResourceSnapshot()??null, verdict:"not-evaluated" };
     }
     if (tool === "sbox_upsert_instance" || tool === "sbox_upsert_script") {
       if (controller.state !== "edit")

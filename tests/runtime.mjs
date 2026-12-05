@@ -30,6 +30,19 @@ try {
   assert.ok(CFrame.new(Vector3.zero, new Vector3(0, 0, -1)).LookVector.FuzzyEquals(new Vector3(0, 0, -1)));
   assert.equal(Color3.fromHex('#ffffff').R, 1);
   assert.equal(UDim2.new(1, 2, 3, 4).Y.Offset, 4);
+  const integer = Instance.new('IntValue');
+  const values=[]; integer.Changed.Connect(v=>values.push(v));
+  for(const [input,expected] of [[1.9,2],[-1.9,-2],[0.5,1],[-0.5,-1],[-0.1,0],[0,0]]) {integer.Value=input;assert.equal(integer.Value,expected);}
+  assert.deepEqual(values,[2,-2,1,-1,0]);
+  integer.Name='RenamedValue'; assert.equal(values.length,5);
+  const noArgs=[]; integer.GetPropertyChangedSignal('Name').Connect((...a)=>noArgs.push(a)); integer.Name='Again';
+  integer.GetAttributeChangedSignal('x').Connect((...a)=>noArgs.push(a));integer.SetAttribute('x',1);
+  assert.deepEqual(noArgs,[[],[]]);
+  const lookup=Instance.new('Folder'), nestedFolder=Instance.new('Folder',lookup);nestedFolder.Name='A';
+  const nestedPart=Instance.new('Part',nestedFolder);nestedPart.Name='B';
+  assert.equal(lookup.FindFirstChild('A.B'),undefined);
+  const literal=Instance.new('Folder',lookup);literal.Name='A.B';assert.equal(lookup.FindFirstChild('A.B'),literal);
+  literal.Name='A..B';assert.equal(lookup.FindFirstChild('A..B'),literal);
   const model = Instance.new('Model');
   const folder = Instance.new('Folder');
   const part = Instance.new('Part', model);
@@ -69,6 +82,25 @@ try {
   assert.equal(tree.starterPlayerScripts.Parent, tree.starterPlayer);
   assert.equal(tree.workspace.GetChildren().length, 2);
   assert.notEqual(createGameTree().game, tree.game);
+  // Audit regressions: waits belong to the emission that started them.
+  const reentrant = new Signal();
+  const firstWait = reentrant.Wait();
+  let nextWait;
+  reentrant.Once(() => { nextWait = reentrant.Wait(); reentrant.Fire(2); });
+  reentrant.Fire(1);
+  assert.deepEqual(await firstWait, [1]);
+  assert.deepEqual(await nextWait, [2]);
+  const destroyedParent = Instance.new('Folder'); destroyedParent.Destroy();
+  assert.throws(() => { Instance.new('Part').Parent = destroyedParent; }, /destroyed/);
+  await assert.rejects(async () => folder.WaitForChild('...', 0), /Invalid/);
+  const cloneModel = Instance.new('Model');
+  const primary = Instance.new('Part', cloneModel); cloneModel.PrimaryPart = primary;
+  tree.workspace.Gravity=42;
+  const clonedWorkspace=tree.workspace.Clone();assert.equal(clonedWorkspace.Gravity,42);
+  const nonArchive=Instance.new('Part',cloneModel);nonArchive.Archivable=false;
+
+  const modelCopy = cloneModel.Clone();
+  assert.equal(modelCopy.PrimaryPart, modelCopy.GetChildren()[0]);
   console.log('Runtime tests passed: datatypes, signals, hierarchy, events, clone, destroy, timeout, default tree.');
 } finally {
   await rm(dir, { recursive: true, force: true });

@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import {StructuredDataBudget,InstanceCreationBudget,withInstanceCreationBudget,Instance,RBXInstance,registerInstanceClass} from '../src/runtime/instance';
+const data=new StructuredDataBudget(4096);
+assert.equal(data.measure('é'),18);
+const shared={message:'ok'};assert.doesNotThrow(()=>data.measure({a:shared,b:shared}));
+const cycle:{self?:unknown}={};cycle.self=cycle;
+assert.throws(()=>data.measure(cycle),/resource limit/);
+const sparse=new Array(100000000);assert.throws(()=>data.measure(sparse),/resource limit/);
+let getterCalls=0;const getter={get value(){getterCalls++;return 1;}};
+assert.throws(()=>data.measure(getter),/accessors/);assert.equal(getterCalls,0);
+const deep:{child?:unknown}={};let current=deep;for(let i=0;i<30;i++){const next={};current.child=next;current=next;}
+assert.throws(()=>data.measure(deep),/resource limit/);
+assert.throws(()=>data.measure(Object.fromEntries(Array.from({length:4100},(_,i)=>[`k${i}`,i]))),/resource limit/);
+const exact=new StructuredDataBudget(18);exact.charge('é');assert.equal(exact.used,18);
+assert.throws(()=>exact.charge(''),/resource limit/);assert.equal(exact.used,18);
+let constructed=0;
+class DataProbe extends RBXInstance{constructor(){super('DataProbe');constructed++;}}
+registerInstanceClass('DataProbe',DataProbe);
+const original=Instance.new<DataProbe>('DataProbe');original.SetAttribute('payload',{message:'x'.repeat(1000)});
+const nodes=new InstanceCreationBudget(10),small=new StructuredDataBudget(512);
+assert.throws(()=>withInstanceCreationBudget(nodes,()=>original.Clone(),small),/resource limit/);
+assert.equal(constructed,1);assert.equal(nodes.used,0);assert.equal(small.used,0);
+assert.throws(()=>withInstanceCreationBudget(nodes,()=>original.SetAttribute('other','x'.repeat(1000)),small),/resource limit/);
+assert.equal(original.GetAttribute('other'),undefined);
+original.SetAttribute('outside',true);assert.equal(original.GetAttribute('outside'),true);
+original.Destroy();
+const limited=Instance.new('Folder'),large=new StructuredDataBudget(1024*1024),nodeBudget=new InstanceCreationBudget(1);
+withInstanceCreationBudget(nodeBudget,()=>{for(let i=0;i<128;i++)limited.SetAttribute(`key${i}`,i);},large);
+assert.throws(()=>withInstanceCreationBudget(nodeBudget,()=>limited.SetAttribute('overflow',true),large),/resource limit/);
+assert.equal(Object.keys(limited.GetAttributes()).length,128);
+withInstanceCreationBudget(nodeBudget,()=>limited.SetAttribute('key0',undefined),large);
+assert.doesNotThrow(()=>withInstanceCreationBudget(nodeBudget,()=>limited.SetAttribute('replacement',true),large));
+assert.throws(()=>withInstanceCreationBudget(nodeBudget,()=>limited.GetPropertyChangedSignal('x'.repeat(1000)),large),/resource limit/);
+limited.Destroy();
+console.log('Structured-data audit passed: logical bytes/UTF-8, alias/cycle, sparse/wide/deep data, accessors, atomic write/Clone and scope restoration');

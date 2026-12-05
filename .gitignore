@@ -6,3 +6,7 @@ dist
 coverage
 *.log
 exports/
+
+.tools/
+
+.cache/

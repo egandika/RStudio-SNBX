@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import {readFile,mkdir,writeFile} from 'node:fs/promises';
+const {chromium}=await import(process.env.PLAYWRIGHT_MODULE??'playwright');
+const base=process.env.SBOX_BROWSER_URL??'http://127.0.0.1:4173';
+const credential=await readFile(process.env.SBOX_AUDIT_SERVER_LOG,'utf8');const token=[...credential.matchAll(/bearer token: ([^\s]+)/g)].at(-1)?.[1];if(!token)throw new Error('Missing audit credential');
+const headers={Authorization:`Bearer ${token}`,'Content-Type':'application/json'};
+const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_EXECUTABLE,args:['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader']});
+try{
+ const page=await browser.newPage({acceptDownloads:true});const errors=[],remote=[];page.on('pageerror',e=>errors.push(String(e)));page.on('request',r=>{if(!r.url().startsWith(base)&&!r.url().startsWith('blob:')&&!r.url().startsWith('data:')&&!r.url().startsWith(base.replace('http','ws')))remote.push(r.url());});
+ await page.goto(base);await page.getByRole('button',{name:'Audit Assets',exact:true}).waitFor();
+ let browserId;for(let i=0;i<100;i++){const r=await fetch(base+'/api/agent',{headers});const d=await r.json();browserId=d.browsers?.[0]?.id;if(browserId)break;await new Promise(resolve=>setTimeout(resolve,50));}assert.ok(browserId);
+ const call=async(tool,args={})=>{const r=await fetch(base+'/api/agent/'+tool,{method:'POST',headers,body:JSON.stringify({...args,browserId})});const d=await r.json();assert.equal(r.ok,true,JSON.stringify(d));if(d.error)throw new Error(d.error);return d.result;};
+ await call('sbox_upsert_script',{path:'ServerScriptService.AssetAuditFixture',className:'Script',source:`-- 'rbxassetid://999'\nlocal texture='rbxassetid://123'\nlocal builtin='rbxasset://textures/test.png'`});
+ const audit=await call('sbox_asset_audit');assert.equal(audit.summary.unique,2);assert.equal(audit.permissionsVerified,false);assert.equal(audit.fetchPerformed,false);
+ const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'Audit Assets',exact:true}).click();const download=await downloadPromise;const stream=await download.createReadStream();const chunks=[];for await(const chunk of stream)chunks.push(chunk);const ui=JSON.parse(Buffer.concat(chunks));assert.deepEqual(ui,audit);
+ const start=performance.now();for(let i=0;i<120;i++)await call('sbox_upsert_instance',{path:`Workspace.Perf${i}`,className:'Part',properties:{Anchored:true,Position:[i%12*4,2,Math.floor(i/12)*4]}});
+ const viewport=page.getByLabel('3D viewport, click to focus keyboard controls').first();const stats=async()=>JSON.parse(await viewport.getAttribute('data-render-stats')??'null');
+ await page.waitForFunction(()=>{const node=document.querySelector('[aria-label="3D viewport, click to focus keyboard controls"]');return JSON.parse(node?.getAttribute('data-render-stats')??'null')?.active>=120;},{},{timeout:20000});
+ const editorStats=await stats();assert.ok(editorStats.active>=120);
+ await page.getByRole('button',{name:'Interactive Worker',exact:true}).click();const panel=page.getByRole('region',{name:'Interactive Worker session'});await panel.getByText('Interactive Worker · playing',{exact:true}).waitFor({timeout:20000});
+ const workerViewport=panel.getByLabel('3D viewport, click to focus keyboard controls');await workerViewport.evaluate(node=>new Promise((resolve,reject)=>{const deadline=performance.now()+30000;const check=()=>{if(JSON.parse(node.getAttribute('data-render-stats')??'null')?.active>=120)return resolve();if(performance.now()>deadline)return reject(new Error('Worker render metrics unavailable'));requestAnimationFrame(check);};check();}));const first=JSON.parse(await workerViewport.getAttribute('data-render-stats')??'null');assert.ok(first?.active>=120);await workerViewport.evaluate((node,frame)=>new Promise((resolve,reject)=>{const deadline=performance.now()+30000;const check=()=>{if((JSON.parse(node.getAttribute('data-render-stats')??'null')?.frames??0)>frame)return resolve();if(performance.now()>deadline)return reject(new Error('Worker frames stalled'));requestAnimationFrame(check);};check();}),first.frames);const second=JSON.parse(await workerViewport.getAttribute('data-render-stats')??'null');
+ assert.ok(second.frames>first.frames);assert.equal(second.created,first.created,'Stable Worker snapshots must not recreate GPU meshes/materials');assert.equal(second.disposed,first.disposed);assert.equal(second.geometries,first.geometries);
+ await panel.getByRole('button',{name:'Close Worker View',exact:true}).click();await panel.waitFor({state:'detached'});assert.deepEqual(errors,[]);assert.deepEqual(remote,[],'Assets/editor must not contact external hosts');
+ await mkdir('.cache/audit',{recursive:true});await writeFile('.cache/audit/viewport-browser.json',JSON.stringify({scope:'software-WebGL emulator smoke, not FPS SLA or native Studio',partsInserted:120,elapsedMs:Math.round(performance.now()-start),editor:editorStats,workerBefore:first,workerAfter:second,externalRequests:remote.length},null,2)+'\n');
+ console.log('Stage 8 production browser passed: asset tool/UI equivalent/no external fetch; 120-part editor and immutable Worker snapshots reuse meshes/materials/geometries.');
+}finally{await browser.close();}

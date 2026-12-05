@@ -1,5 +1,5 @@
 import { MultiplayerSession } from "../multiplayer/broadcast";
-import type { TabSession } from "../multiplayer/session";
+import { validateTabSession, type TabSession } from "../multiplayer/session";
 import { Signal, Vector3 } from "./datatypes";
 import {
   DataModel,
@@ -8,6 +8,9 @@ import {
   RBXInstance,
   Script,
   BasePart,
+  cloneRuntimeValue,
+  Player,
+  attachCharacterLoader,
 } from "./instance";
 import { LuaEngine, type LuaEngineOptions, type OutputLog } from "./luaEngine";
 import { game as editorGame } from "./gameTree";
@@ -24,8 +27,7 @@ export function cloneGameTree(source: DataModel): DataModel {
     return copy;
   };
   const root = walk(source) as DataModel;
-  const remap = (v: unknown): unknown =>
-    v instanceof RBXInstance ? (copies.get(v) ?? null) : v;
+  const remap = (v: unknown): unknown => cloneRuntimeValue(v, copies);
   for (const [original, copy] of copies) {
     const properties = new Set<string>();
     for (
@@ -61,11 +63,18 @@ export class PlaytestController {
   engine?: LuaEngine;
   physics?: PhysicsWorld;
   character?: CharacterController;
+  private player?: Player;
+  private deathElapsed = 0;
+  private respawnCount = 0;
+  private respawnBlocked = false;
+  private loadingCharacter = false;
   private session = 0;
+  private starting?: Promise<void>;
   private network?: MultiplayerSession;
   private networkSession?: TabSession;
   configureMultiplayer(session: TabSession): void {
     if (this.state !== "edit") throw new Error("Stop before changing session");
+    validateTabSession(session);
     this.networkSession = { ...session };
   }
   constructor(
@@ -80,8 +89,18 @@ export class PlaytestController {
     this.game = game;
     this.Changed.Fire();
   }
-  async play(): Promise<void> {
-    if (this.state !== "edit") return;
+  play(): Promise<void> {
+    if (this.state === "starting" && this.starting) return this.starting;
+    if (this.state !== "edit") return Promise.resolve();
+    const operation = this.startPlay();
+    this.starting = operation;
+    const clear = () => {
+      if (this.starting === operation) this.starting = undefined;
+    };
+    operation.then(clear, clear);
+    return operation;
+  }
+  private async startPlay(): Promise<void> {
     const session = ++this.session;
     this.state = "starting";
     this.logs.length = 0;
@@ -101,17 +120,37 @@ export class PlaytestController {
       await engine.initialize();
       if (this.session !== session) return;
       const physics = (this.physics = new PhysicsWorld(this.game.Workspace));
-      const character = (this.character = new CharacterController(
-        this.game,
-        physics,
-      ));
+      const player = (this.player = Instance.new<Player>("Player"));
+      player.Name = this.networkSession?.name ?? "Player1";
+      player.UserId = this.networkSession?.userId ?? 1;
+      this.deathElapsed = 0;
+      this.respawnCount = 0;
+      this.respawnBlocked = false;
+      attachCharacterLoader(player, () => this.loadCharacter());
       let accumulator = 0;
       engine.BeforeHeartbeat.Connect((dt) => {
         accumulator += dt;
         while (accumulator >= 1 / 120) {
-          character.beforeStep(1 / 120);
+          const character = this.character;
+          character?.beforeStep(1 / 120);
           physics.step(1 / 120);
-          character.syncBody();
+          character?.syncBody();
+          if (
+            character &&
+            character.humanoid.Health <= 0 &&
+            this.game.Players.CharacterAutoLoads &&
+            !this.respawnBlocked
+          ) {
+            this.deathElapsed += 1 / 120;
+            if (this.deathElapsed >= this.game.Players.RespawnTime) {
+              try {
+                this.loadCharacter();
+              } catch (error) {
+                this.respawnBlocked = true;
+                engine.reportRuntimeError("CharacterLifecycle", String(error));
+              }
+            }
+          } else this.deathElapsed = 0;
           accumulator -= 1 / 120;
         }
       });
@@ -129,18 +168,16 @@ export class PlaytestController {
         await engine.runScript(script);
       }
       if (this.session !== session) return;
-      if (this.networkSession) {
-        character.player.Name = this.networkSession.name;
-        character.player.UserId = this.networkSession.userId;
-        character.model.Name = this.networkSession.name;
-      }
-      character.publish(() => engine.flushEvents());
+      this.game.Players.LocalPlayer = player;
+      player.Parent = this.game.Players;
       engine.flushEvents();
-      setActiveCharacter(character);
+      if (!this.character && this.game.Players.CharacterAutoLoads)
+        this.loadCharacter();
+      engine.flushEvents();
       if (this.networkSession) {
         this.network = new MultiplayerSession(
           this.game,
-          character.player,
+          player,
           this.networkSession,
           (message) => {
             const log: OutputLog = {
@@ -150,9 +187,14 @@ export class PlaytestController {
               message,
             };
             this.logs.push(log);
+            if (this.logs.length > 2000) this.logs.shift();
             this.Output.Fire(log);
           },
         );
+      }
+      if (this.network) {
+        await this.network.waitForServer();
+        if (this.session !== session) return;
       }
       const starter = this.game.StarterPlayer.FindFirstChild(
         "StarterPlayerScripts",
@@ -172,6 +214,47 @@ export class PlaytestController {
       }
     }
   }
+  private loadCharacter(): import("./instance").Model {
+    if (
+      this.loadingCharacter ||
+      !this.player ||
+      !this.physics ||
+      !this.engine ||
+      !["starting", "playing"].includes(this.state) ||
+      this.player.IsDestroyed()
+    )
+      throw new Error("Character loading unavailable or reentrant");
+    if (this.respawnCount >= 64)
+      throw new Error("Character spawn resource limit exceeded");
+    this.loadingCharacter = true;
+    try {
+      this.character?.dispose(true);
+      this.character = undefined;
+      const character = new CharacterController(
+        this.game,
+        this.physics,
+        this.player,
+      );
+      this.character = character;
+      this.deathElapsed = 0;
+      this.respawnCount++;
+      character.publish();
+      setActiveCharacter(character);
+      if (this.state === "playing") this.Changed.Fire();
+      return character.model;
+    } finally {
+      this.loadingCharacter = false;
+    }
+  }
+  multiplayerDiagnostics() {
+    return (
+      this.network?.diagnostics() ?? {
+        transport: "none",
+        authenticated: false,
+        propertyReplication: false,
+      }
+    );
+  }
   stop(): void {
     if (this.state === "edit") return;
     ++this.session;
@@ -185,6 +268,13 @@ export class PlaytestController {
     this.physics = undefined;
     this.character?.dispose();
     this.character = undefined;
+    if (this.player) {
+      attachCharacterLoader(this.player);
+      if (this.game.Players.LocalPlayer === this.player)
+        this.game.Players.LocalPlayer = null;
+      this.player.Destroy();
+      this.player = undefined;
+    }
     setActiveCharacter();
     if (this.game !== this.editor) this.game.Destroy();
     this.game = this.editor;

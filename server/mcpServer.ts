@@ -1,5 +1,9 @@
+import { NativeStudioBackend } from "./nativeStudio";
+import { deserializeProject } from "../src/storage/serialization";
+import { RUNTIME_CAPABILITIES } from "../src/runtime/runtimeCapabilities";
+import { analyzeLuau } from "./luauAnalysis";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdir, writeFile, lstat } from "node:fs/promises";
+import { mkdir, writeFile, lstat, unlink } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
@@ -109,6 +113,7 @@ export function agentBridgePlugin(): Plugin {
       string,
       { transport: StreamableHTTPServerTransport; server: Server }
     >();
+    const nativeStudio = new NativeStudioBackend();
     let closed = false;
     const allowedOrigin = (req: IncomingMessage) => {
       const origin = req.headers.origin;
@@ -133,6 +138,9 @@ export function agentBridgePlugin(): Plugin {
       signal?: AbortSignal,
     ): Promise<unknown> => {
       if (signal?.aborted) throw new Error("Request cancelled");
+      if (tool === "sbox_native_studio") return nativeStudio.dispatch(args, signal);
+      if (tool === "sbox_analyze_script")
+        return analyzeLuau(args.source, { root: vite.config.root, signal, context: args.context });
       if (pending.size >= 256)
         throw new Error("Too many pending agent commands");
       const candidates = [...browsers.values()].filter(
@@ -193,7 +201,12 @@ export function agentBridgePlugin(): Plugin {
         );
       });
       if (tool === "sbox_export_rbxlx") {
-        const data = result as { xml?: unknown; rojo?: unknown };
+        if(args.reportOnly===true)return result;
+        const data = result as { xml?: unknown; rojo?: {report?:unknown};report?:{lossless?:boolean;issues?:unknown[]};project?:unknown };
+        if(!data.report||typeof data.report.lossless!=='boolean'||!Array.isArray(data.report.issues)||!data.project)throw new Error('Browser export is missing its fidelity report or project backup');
+        if(data.report.issues.some(i=>i&&typeof i==='object'&&'severity' in i&&i.severity==='error'))throw new Error('Export contains fatal fidelity errors');
+        if(!data.report.lossless&&args.allowLossy!==true)throw new Error('Lossy export was not acknowledged');
+        const validated=deserializeProject(data.project as import('../src/storage/serialization').ProjectDocument);validated.Destroy();
         if (typeof data?.xml !== "string" || !data.xml.startsWith("<?xml"))
           throw new Error("Browser returned invalid XML response");
         const filename = args.filename ?? "rstudio-project.rbxlx";
@@ -213,24 +226,17 @@ export function agentBridgePlugin(): Plugin {
           `-${randomUUID()}.rbxlx`,
         );
         const path = join(directory, savedName);
-        await writeFile(path, data.xml, { encoding: "utf8", flag: "wx" });
-        let rojoPath: string | undefined;
-        if (args.includeRojo && data.rojo) {
-          rojoPath = join(
-            directory,
-            savedName.replace(/\.rbxlx$/, ".rojo.json"),
-          );
-          await writeFile(rojoPath, JSON.stringify(data.rojo, null, 2), {
-            encoding: "utf8",
-            flag: "wx",
-          });
-        }
-        return {
-          path,
-          bytes: Buffer.byteLength(data.xml),
-          ...(rojoPath ? { rojoPath } : {}),
-          ...(args.includeXml ? { xml: data.xml } : {}),
-        };
+        const projectPath=path.replace(/\.rbxlx$/,'.project.json'),reportPath=path.replace(/\.rbxlx$/,'.fidelity.json');
+        const written:string[]=[];
+        const save=async(file:string,content:string)=>{await writeFile(file,content,{encoding:'utf8',flag:'wx'});written.push(file);};
+        let rojoPath:string|undefined;
+        try{
+          await save(projectPath,JSON.stringify(data.project,null,2));
+          await save(reportPath,JSON.stringify({report:data.report,rojoReport:data.rojo?.report},null,2));
+          if(args.includeRojo&&data.rojo){rojoPath=path.replace(/\.rbxlx$/,'.rojo.json');await save(rojoPath,JSON.stringify(data.rojo,null,2));}
+          await save(path,data.xml);
+        }catch(error){await Promise.all(written.map(file=>unlink(file).catch(()=>{})));throw error;}
+        return {path,projectPath,reportPath,report:data.report,bytes:Buffer.byteLength(data.xml),...(rojoPath?{rojoPath,rojoReport:data.rojo?.report}:{}),...(args.includeXml?{xml:data.xml}:{})};
       }
       return result;
     };
@@ -328,7 +334,13 @@ export function agentBridgePlugin(): Plugin {
         json(res, 403, { error: "Origin not allowed" });
         return;
       }
-      if (!authorized(req)) {
+      const browserAnalysis =
+        url.pathname === "/api/agent/sbox_analyze_script" &&
+        req.headers["x-sbox-browser"] === "1" &&
+        req.headers["sec-fetch-site"] === "same-origin" &&
+        typeof req.headers.authorization === "string" &&
+        same(req.headers.authorization, `Bearer ${browserToken}`);
+      if (!authorized(req) && !browserAnalysis) {
         res.setHeader("WWW-Authenticate", "Bearer");
         json(res, 401, {
           error:
@@ -340,6 +352,8 @@ export function agentBridgePlugin(): Plugin {
         if (url.pathname === "/api/agent" && req.method === "GET") {
           json(res, 200, {
             service: "rstudio-sbox",
+            capabilities: RUNTIME_CAPABILITIES,
+            nativeStudio: nativeStudio.status(),
             browsers: [...browsers.values()].map(({ id, title }) => ({
               id,
               title,
@@ -443,6 +457,7 @@ export function agentBridgePlugin(): Plugin {
     const close = () => {
       if (closed) return;
       closed = true;
+      void nativeStudio.disconnect();
       http.off("upgrade", upgrade);
       for (const p of [...pending.values()]) {
         p.cleanup();

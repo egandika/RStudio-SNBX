@@ -1,0 +1,44 @@
+name: Verify emulator contracts
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SBOX_REQUIRE_LUAU: '1'
+      SBOX_STUDIO_MCP_ENABLED: '0'
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Build checksum-pinned isolated Luau tools
+        run: npm run setup:luau
+      - name: Install pinned Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Typecheck, regressions, build, budgets and production browser acceptance
+        run: npm run verify
+      - name: Dependency advisory gate
+        run: npm audit --audit-level=high
+      - name: Upload bounded non-credential audit reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: emulator-audit
+          path: .cache/audit/
+          retention-days: 7
+          include-hidden-files: true
+          if-no-files-found: warn

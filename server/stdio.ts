@@ -18,7 +18,7 @@ const server = createMcpServer(async (tool, args, signal) => {
     },
     body: JSON.stringify({
       ...args,
-      ...(!args.browserId && process.env.SBOX_BROWSER_ID
+      ...(tool !== "sbox_native_studio" && !args.browserId && process.env.SBOX_BROWSER_ID
         ? { browserId: process.env.SBOX_BROWSER_ID }
         : {}),
     }),

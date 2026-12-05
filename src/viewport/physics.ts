@@ -35,6 +35,7 @@ export class PhysicsWorld {
     for(const p of this.velocities.keys()) if(!alive.has(p)) this.velocities.delete(p);
     for(const p of this.colliders.keys()) if(!alive.has(p)) this.colliders.delete(p);
     this.grounded.clear();
+    const simulated = new Set<BasePart>();
     for(const part of parts) {
       if(part.Anchored) { this.velocities.delete(part); continue; }
       let velocity=this.getVelocity(part).add(new Vector3(0,-this.workspace.Gravity*dt,0));
@@ -42,6 +43,7 @@ export class PhysicsWorld {
       for(const axis of ['X','Z','Y'] as const) {
         const delta=velocity[axis]*dt;
         if(!delta) continue;
+        simulated.add(part);
         const before=this.box(part);
         let movement=delta;
         if(part.CanCollide) for(const other of parts) {
@@ -67,7 +69,9 @@ export class PhysicsWorld {
     for(let i=0;i<parts.length;i++) for(let j=i+1;j<parts.length;j++) {
       const a=parts[i],b=parts[j];
       if(!a.CanTouch || !b.CanTouch || !boxes.has(a) || !boxes.has(b) || !overlaps(boxes.get(a)!,boxes.get(b)!)) continue;
-      const key=[a.Id,b.Id].sort().join(':'); next.set(key,[a,b]);
+      const key=[a.Id,b.Id].sort().join(':');
+      if (!this.contacts.has(key) && ((a.Anchored && b.Anchored) || (!simulated.has(a) && !simulated.has(b)))) continue;
+      next.set(key,[a,b]);
       if(!this.contacts.has(key)) { a._setTouching(b,true); if(!b.IsDestroyed() && !a.IsDestroyed()) b._setTouching(a,true); }
     }
     for(const [key,[a,b]] of this.contacts) if(!next.has(key)) { a._setTouching(b,false); b._setTouching(a,false); }

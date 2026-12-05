@@ -7,7 +7,7 @@ const dir=await mkdtemp(resolve('node_modules/.playtest-tests-'));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let controller;
 try{
-  for(const file of ['runtime/datatypes','runtime/instance','runtime/gameTree','runtime/luauPreprocessor','runtime/mockRobloxApi','runtime/luaEngine','runtime/character','runtime/playtest','viewport/physics','storage/serialization','multiplayer/session','multiplayer/broadcast']){
+  for(const file of ['runtime/runtimeCapabilities','runtime/datatypes','runtime/instance','runtime/gameTree','runtime/luauPreprocessor','runtime/mockRobloxApi','runtime/luaEngine','runtime/character','runtime/playtest','viewport/physics','storage/serialization','multiplayer/session','multiplayer/broadcast']){
     let source=await readFile('src/'+file+'.ts','utf8');
     source=source.replace(/import wasmUrl from ['"]wasmoon\/dist\/glue\.wasm\?url['"];?/,`const wasmUrl=${JSON.stringify(resolve('node_modules/wasmoon/dist/glue.wasm'))};`);
     let {outputText}=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}});
@@ -22,6 +22,17 @@ try{
   const {PlaytestController,cloneGameTree}=await load('runtime/playtest');
   const {CharacterController}=await load('runtime/character');
   const tree=createGameTree();
+  const nested={scores:[1,2],reference:tree.baseplate,table:Object.assign(Object.create(null),{value:1})};tree.game.SetAttribute('nested',nested);
+  const isolated=cloneGameTree(tree.game);const isolatedValue=isolated.GetAttribute('nested');
+  isolatedValue.scores.push(3);assert.deepEqual(nested.scores,[1,2]);isolatedValue.table.value=2;assert.equal(nested.table.value,1);
+  assert.equal(isolatedValue.reference,isolated.Workspace.FindFirstChild('Baseplate'));isolated.Destroy();
+
+  const staticA=Instance.new('Part',tree.workspace),staticB=Instance.new('Part',tree.workspace);
+  staticA.Anchored=staticB.Anchored=true;staticA.Position=staticB.Position=new Vector3(100,100,100);
+  let staticTouches=0;staticA.Touched.Connect(()=>staticTouches++);
+  const staticWorld=new PhysicsWorld(tree.workspace);staticWorld.step(1/120);assert.equal(staticTouches,0);
+  staticB.Position=new Vector3(101,100,100);staticWorld.step(1/120);assert.equal(staticTouches,0);
+  staticA.Destroy();staticB.Destroy();staticWorld.dispose();
   const floor=tree.baseplate;
   const falling=Instance.new('Part',tree.workspace);falling.Name='Falling';falling.Size=new Vector3(2,2,2);falling.Position=new Vector3(12,12,0);
   const sensor=Instance.new('Part',tree.workspace);sensor.Name='Sensor';sensor.Size=new Vector3(4,4,4);sensor.Position=new Vector3(12,2,0);sensor.Anchored=true;sensor.CanCollide=false;
@@ -64,7 +75,7 @@ task.delay(0.3,function() workspace.Sensor.Name="RuntimeSensor";print("runtime c
 `;
   const local=Instance.new('LocalScript',tree.starterPlayerScripts);local.Source='assert(game.Players.LocalPlayer.Character); print("local ready",script.Name)';
   controller=new PlaytestController(tree.game,{frameMilliseconds:5});
-  await controller.play();assert.equal(controller.state,'playing');assert.notEqual(controller.game,tree.game);
+  const firstStart=controller.play();const concurrentStart=controller.play();assert.equal(firstStart,concurrentStart);await concurrentStart;assert.equal(controller.state,'playing');assert.notEqual(controller.game,tree.game);
   assert.ok(controller.logs.some(l=>l.message==='player added\tPlayer1'));assert.ok(controller.logs.some(l=>l.message==='character added\tPlayer1'));
   controller.botMoveTo(new Vector3(12,3,0));
   await sleep(1200);

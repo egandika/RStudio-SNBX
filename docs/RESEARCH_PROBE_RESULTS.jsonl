@@ -1,0 +1,11 @@
+{"probe":"IntValue rounding and Changed","actual":{"value":1,"changed":"Value"},"expectedRoblox":{"value":2,"changed":2}}
+{"probe":"Property signal arguments","actual":["Changed"],"expectedRoblox":[]}
+{"probe":"Initially overlapping anchored parts","actualTouches":1,"expectedPhysicalMovement":false}
+{"probe":"FindFirstChild treats dot as path","actual":"Nested","expectedRoblox":null}
+{"probe":"spawn-order","logs":[{"type":"print","message":"before"},{"type":"print","message":"after"},{"type":"print","message":"spawned"}]}
+{"probe":"missing-member","logs":[{"type":"print","message":"true\tnil"}]}
+{"probe":"safe-standard-library","logs":[{"type":"print","message":"nil\tnil\tnil\tnil\tnil\tnil\tnil"}]}
+{"probe":"cframe-multiple-returns","logs":[{"type":"print","message":"1"}]}
+{"probe":"enum-and-tweeninfo-types","logs":[{"type":"print","message":"EnumItem\tstring\ttable"}]}
+{"probe":"signal-user-fire","logs":[{"type":"print","message":"true"}]}
+{"probe":"strict-annotation-not-analyzed","logs":[{"type":"print","message":"not a number"}]}

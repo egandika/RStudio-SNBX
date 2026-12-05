@@ -20,6 +20,7 @@ export default defineConfig({
     target: "esnext",
     outDir: "dist",
     sourcemap: true,
+    manifest: true,
     rollupOptions: {
       output: { manualChunks: { three: ["three"], lua: ["wasmoon"] } },
     },

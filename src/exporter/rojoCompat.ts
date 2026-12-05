@@ -1,3 +1,5 @@
+import {serializeProject,persistentProperties,FidelityError,type FidelityReport,type FidelityIssue} from '../storage/serialization';
+import type {ExportOptions} from './toRbxlx';
 import {
   DataModel,
   LuaSourceContainer,
@@ -5,11 +7,20 @@ import {
   Script,
 } from "../runtime/instance";
 export interface RojoExport {
+  report:FidelityReport;
   files: Record<string, string>;
   project: { name: string; tree: Record<string, unknown> };
 }
 /** JSON file bundle. Preserve it as paths->UTF-8 content, or materialize it with the server exporter. */
-export function exportRojo(game: DataModel): RojoExport {
+export function exportRojo(game: DataModel,options:ExportOptions={}): RojoExport {
+  const backup=serializeProject(game),issues:FidelityIssue[]=[];
+  for(const node of [game,...game.GetDescendants()]){
+    for(const key of Object.keys(node.GetAttributes()))issues.push({code:'ATTRIBUTES_UNSUPPORTED',path:`${node.Id}.attributes.${key}`,message:'Attribute is retained in the project JSON backup, not the Rojo sync tree.',severity:'warning'});
+    for(const key of persistentProperties(node))if(!['Name','Archivable','Source','Enabled'].includes(key))issues.push({code:'PROPERTY_UNSUPPORTED',path:`${node.Id}.${key}`,message:'Property is retained in the project JSON backup, not this scripts-oriented Rojo bundle.',severity:'warning'});
+    if(!node.Archivable)issues.push({code:'ARCHIVABLE_UNSUPPORTED',path:`${node.Id}.Archivable`,message:'Rojo bundle does not persist Archivable=false.',severity:'warning'});
+  }
+  const report:FidelityReport={format:'rojo',lossless:issues.length===0,issues,nativeStudioVerified:false};
+  if(!report.lossless&&!options.allowLossy)throw new FidelityError(report);
   const files: Record<string, string> = {};
   const segment = (name: string) => {
     const encoded = encodeURIComponent(name || "Unnamed")
@@ -65,7 +76,7 @@ export function exportRojo(game: DataModel): RojoExport {
   });
   const used = new Set<string>();
   for (const child of game.GetChildren()) {
-    if (Object.prototype.hasOwnProperty.call(tree, child.Name))
+    if (child.Name.startsWith('$')||Object.prototype.hasOwnProperty.call(tree, child.Name))
       throw new Error(
         "Duplicate or reserved root name cannot be represented in a Rojo project: " +
           child.Name,
@@ -82,6 +93,8 @@ export function exportRojo(game: DataModel): RojoExport {
     tree,
   };
   files["default.project.json"] = JSON.stringify(project, null, 2);
-  return { files, project };
+  files['rstudio.project.json']=JSON.stringify(backup,null,2);
+  files['fidelity-report.json']=JSON.stringify(report,null,2);
+  return { files, project,report };
 }
 export const toRojoJSON = exportRojo;
