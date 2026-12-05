@@ -9,7 +9,8 @@ export interface BridgeOptions {
 export class AgentWsClient {
   private socket?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
-  private stopped = false;
+  private stopped = true;
+  private generation = 0;
   private requests = new Map<string, AbortController>();
   private browserId =
     globalThis.crypto?.randomUUID?.() ??
@@ -19,11 +20,13 @@ export class AgentWsClient {
     private options: BridgeOptions,
   ) {}
   start(): void {
+    if (!this.stopped) return;
     this.stopped = false;
-    this.connect();
+    this.connect(++this.generation);
   }
-  private async connect(): Promise<void> {
-    if (this.stopped) return;
+  private async connect(generation = this.generation): Promise<void> {
+    const stale = () => this.stopped || generation !== this.generation;
+    if (stale()) return;
     let token = this.options.token;
     if (!token) {
       try {
@@ -33,12 +36,13 @@ export class AgentWsClient {
         if (!response.ok) throw new Error("Bridge unavailable");
         token = (await response.json()).token;
       } catch {
+        if (stale()) return;
         this.options.onStatus(false);
-        if (!this.stopped) this.timer = setTimeout(() => this.connect(), 1500);
+        this.timer = setTimeout(() => this.connect(generation), 1500);
         return;
       }
     }
-    if (this.stopped) return;
+    if (stale()) return;
     if (!token) {
       this.options.onStatus(false);
       return;
@@ -48,6 +52,10 @@ export class AgentWsClient {
     url.searchParams.set("token", token);
     const socket = (this.socket = new WebSocket(url));
     socket.onopen = () => {
+      if (stale() || this.socket !== socket) {
+        socket.close();
+        return;
+      }
       socket.send(
         JSON.stringify({
           type: "hello",
@@ -58,12 +66,15 @@ export class AgentWsClient {
       this.options.onStatus(true, this.browserId);
     };
     socket.onmessage = async (event) => {
+      if (stale() || this.socket !== socket) return;
       let command: AgentRequest;
       try {
         command = JSON.parse(event.data);
       } catch {
         return;
       }
+      if (!command || typeof command !== "object" || Array.isArray(command))
+        return;
       if ((command as { type: string }).type === "cancel") {
         this.requests.get(command.id)?.abort();
         return;
@@ -104,21 +115,25 @@ export class AgentWsClient {
       }
     };
     socket.onclose = () => {
+      if (stale() || this.socket !== socket) return;
       this.options.onStatus(false);
       for (const c of this.requests.values()) c.abort();
       this.requests.clear();
-      if (!this.stopped) this.timer = setTimeout(() => this.connect(), 1500);
+      if (!stale())
+        this.timer = setTimeout(() => this.connect(generation), 1500);
     };
     socket.onerror = () => socket.close();
   }
   dispose(): void {
     this.stopped = true;
+    ++this.generation;
     clearTimeout(this.timer);
     for (const c of this.requests.values()) c.abort();
     this.requests.clear();
     if (this.socket) {
       this.socket.onclose = null;
       this.socket.close();
+      this.socket = undefined;
     }
     this.options.onStatus(false);
   }

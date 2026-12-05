@@ -120,7 +120,7 @@ export function createDemoGameTree(): GameTree {
   const script = Instance.new<Script>("Script", tree.serverScriptService);
   script.Name = "CoinManager";
   script.Source = `local Players = game:GetService("Players")
-local function setupPlayer(player)
+local function setupPlayer(player: Player)
     if player:FindFirstChild("leaderstats") then return end
     local stats = Instance.new("Folder", player)
     stats.Name = "leaderstats"
@@ -130,16 +130,21 @@ local function setupPlayer(player)
 end
 Players.PlayerAdded:Connect(setupPlayer)
 for _, player in ipairs(Players:GetPlayers()) do setupPlayer(player) end
-local coin = workspace:WaitForChild("KoinEmas")
+local coinInstance = workspace:WaitForChild("KoinEmas")
+assert(coinInstance:IsA("BasePart"), "KoinEmas must be a BasePart")
+local coin = (coinInstance :: BasePart)
 local collected = false
 coin.Touched:Connect(function(hit: BasePart)
     if collected then return end
-    local player = Players:GetPlayerFromCharacter(hit.Parent)
+    local character = hit.Parent
+    if not character or not character:IsA("Model") then return end
+    local player = Players:GetPlayerFromCharacter((character :: Model))
     if not player then return end
     local stats = player:FindFirstChild("leaderstats")
     if not stats then return end
-    local coins = stats:FindFirstChild("Coins")
-    if not coins then return end
+    local coinsInstance = stats:FindFirstChild("Coins")
+    if not coinsInstance or not coinsInstance:IsA("IntValue") then return end
+    local coins = (coinsInstance :: IntValue)
     collected = true
     coins.Value += 10
     print(player.Name .. " collected KoinEmas; Coins=" .. coins.Value)

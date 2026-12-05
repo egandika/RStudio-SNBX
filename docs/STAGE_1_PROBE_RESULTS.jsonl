@@ -1,0 +1,11 @@
+{"probe":"IntValue rounding and Changed","actual":{"value":2,"changed":2},"expectedRoblox":{"value":2,"changed":2}}
+{"probe":"Property signal arguments","actual":[],"expectedRoblox":[]}
+{"probe":"Initially overlapping anchored parts","actualTouches":0,"expectedPhysicalMovement":false}
+{"probe":"FindFirstChild treats dot as path","expectedRoblox":null}
+{"probe":"spawn-order","logs":[{"type":"print","message":"before"},{"type":"print","message":"spawned"},{"type":"print","message":"after"}]}
+{"probe":"missing-member","logs":[{"type":"print","message":"false\tDefinitelyMissingMember is not a valid member of Workspace \"Workspace\""}]}
+{"probe":"safe-standard-library","logs":[{"type":"print","message":"nil\tnil\tnil\tnil\tnil\tnil\tnil"}]}
+{"probe":"cframe-multiple-returns","logs":[{"type":"print","message":"12"}]}
+{"probe":"enum-and-tweeninfo-types","logs":[{"type":"print","message":"EnumItem\tstring\ttable"}]}
+{"probe":"signal-user-fire","logs":[{"type":"print","message":"false"}]}
+{"probe":"strict-annotation-not-analyzed","logs":[{"type":"print","message":"not a number"}]}

@@ -8,6 +8,7 @@ const dir = await mkdtemp(resolve("node_modules/.agent-tests-"));
 let controller;
 try {
   for (const file of [
+    "runtime/runtimeCapabilities",
     "runtime/datatypes",
     "runtime/instance",
     "runtime/gameTree",
@@ -18,6 +19,7 @@ try {
     "runtime/playtest",
     "viewport/physics",
     "storage/serialization",
+    "storage/rbxlxImport",
     "multiplayer/session",
     "multiplayer/broadcast",
     "exporter/toRbxlx",
@@ -63,6 +65,9 @@ try {
     (await call("sbox_get_tree")).scripts[0].path,
     "ServerScriptService.CoinManager",
   );
+  const discovery=await call("sbox_get_tree");
+  assert.equal(discovery.capabilities.execution.safeForUntrustedCode,false);
+  assert.equal(discovery.resources,null);
   await call("sbox_upsert_instance", {
     path: "Workspace.Sensor",
     className: "Part",
@@ -99,7 +104,7 @@ try {
     className: "Script",
     source: 'print("<tag> & marker ]]> end")',
   });
-  await call("sbox_playtest_control", { action: "play" });
+  await call("sbox_playtest_control", { action: "legacy_play" });
   await assert.rejects(
     () =>
       call("sbox_upsert_instance", {
@@ -162,7 +167,7 @@ try {
   const lua = tree.serverScriptService.FindFirstChild("QuoteTest");
   const original = lua.Source;
   lua.Source = '-- contains ]]> & < >\nreturn "ok"';
-  const xml = toRbxlx(tree.game);
+  const xml = toRbxlx(tree.game,{allowLossy:true});
   assert.equal(XMLValidator.validate(xml), true);
   assert.ok(xml.includes("<![CDATA["));
   const parsed = new XMLParser({
@@ -191,14 +196,16 @@ try {
   const module = Instance.new("ModuleScript", tree.replicatedStorage);
   module.Name = "Shared";
   module.Source = "return 42";
-  const rojo = exportRojo(tree.game);
+  const rojo = exportRojo(tree.game,{allowLossy:true});
   assert.equal(
     rojo.files["src/StarterPlayer/StarterPlayerScripts/Client.client.luau"],
     local.Source,
   );
   assert.equal(rojo.files["src/ReplicatedStorage/Shared.luau"], "return 42");
   assert.ok(rojo.files["src/ServerScriptService/CoinManager.server.luau"]);
-  const data = await call("sbox_export_rbxlx", { includeRojo: true });
+  await assert.rejects(call('sbox_export_rbxlx',{reportOnly:'true'}),/reportOnly must be a boolean/);
+  const reportOnly=await call('sbox_export_rbxlx',{reportOnly:true,includeRojo:true});assert.equal(reportOnly.xml,undefined);assert.equal(reportOnly.rojoReport.lossless,false);
+  const data = await call("sbox_export_rbxlx", { includeRojo: true,allowLossy:true });
   assert.ok(data.xml.includes("KoinEmas"));
   assert.ok(data.rojo.files["default.project.json"]);
   lua.Source = original;

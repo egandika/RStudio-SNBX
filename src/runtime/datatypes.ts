@@ -68,6 +68,9 @@ export class Signal<T extends any[] = []> {
   /** Fires the signal, invoking every connected callback. */
   Fire(...args: T): void {
     const snapshot = this._records.slice();
+    // Detach waiters before callbacks: a reentrant Fire must not steal this emission.
+    const waiting = this._waiting;
+    this._waiting = [];
     for (const record of snapshot) {
       if (!record.connected) continue;
       if (record.once) this._disconnect(record);
@@ -80,16 +83,10 @@ export class Signal<T extends any[] = []> {
       }
     }
 
-    if (this._waiting.length > 0) {
-      const waiting = this._waiting;
-      this._waiting = [];
-      for (const thread of waiting) {
-        thread.resolve(args);
-      }
-    }
+    for (const thread of waiting) thread.resolve(args);
   }
 
-  /** Disconnects every callback and resumes pending Wait() calls with nothing. */
+  /** Disconnects every callback and discards pending wait registrations. */
   DisconnectAll(): void {
     for (const record of this._records) {
       record.connected = false;
@@ -103,7 +100,10 @@ export class Signal<T extends any[] = []> {
     return this._records.length;
   }
 
-  private _connect(callback: SignalCallback<T>, once: boolean): RBXScriptConnection {
+  private _connect(
+    callback: SignalCallback<T>,
+    once: boolean,
+  ): RBXScriptConnection {
     if (typeof callback !== "function") {
       throw new TypeError("Signal callback must be a function");
     }
@@ -179,7 +179,11 @@ export class Vector3 {
   get Unit(): Vector3 {
     const magnitude = this.Magnitude;
     if (magnitude === 0) return Vector3.zero;
-    return new Vector3(this.X / magnitude, this.Y / magnitude, this.Z / magnitude);
+    return new Vector3(
+      this.X / magnitude,
+      this.Y / magnitude,
+      this.Z / magnitude,
+    );
   }
 
   Lerp(other: Vector3, alpha: number): Vector3 {
@@ -233,7 +237,11 @@ export class Vector3 {
   }
 
   Floor(): Vector3 {
-    return new Vector3(Math.floor(this.X), Math.floor(this.Y), Math.floor(this.Z));
+    return new Vector3(
+      Math.floor(this.X),
+      Math.floor(this.Y),
+      Math.floor(this.Z),
+    );
   }
 
   Ceil(): Vector3 {
@@ -270,13 +278,23 @@ export class Vector3 {
 // ---------------------------------------------------------------------------
 
 export class CFrame {
+  private _matrix?:number[];
   readonly Position: Vector3;
   /** Euler angles in radians (X = pitch, Y = yaw, Z = roll). */
   readonly Rotation: Vector3;
 
-  constructor(position: Vector3 = Vector3.zero, rotation: Vector3 = Vector3.zero) {
+  constructor(
+    position: Vector3 = Vector3.zero,
+    rotation: Vector3 = Vector3.zero,
+  ) {
     this.Position = position;
     this.Rotation = rotation;
+  }
+
+  /** Exact row-major 3x3 persistence path; Euler angles remain a derived view. */
+  static fromComponents(values:readonly number[]):CFrame {
+    if(values.length!==12||!values.every(n=>typeof n==='number'&&Number.isFinite(n)))throw new Error('CFrame requires 12 finite components');
+    return CFrame._fromBasis(new Vector3(values[0],values[1],values[2]),new Vector3(values[3],values[6],values[9]),new Vector3(values[4],values[7],values[10]),new Vector3(values[5],values[8],values[11]));
   }
 
   static new(): CFrame;
@@ -289,7 +307,9 @@ export class CFrame {
     z = 0,
   ): CFrame {
     if (typeof xOrPosition === "number") {
-      return new CFrame(new Vector3(xOrPosition, typeof y === "number" ? y : 0, z));
+      return new CFrame(
+        new Vector3(xOrPosition, typeof y === "number" ? y : 0, z),
+      );
     }
     if (y instanceof Vector3) {
       return CFrame.lookAt(xOrPosition, y);
@@ -460,6 +480,7 @@ export class CFrame {
   }
 
   private _basis(): { xAxis: Vector3; yAxis: Vector3; zAxis: Vector3 } {
+    if(this._matrix){const m=this._matrix;return {xAxis:new Vector3(m[0],m[3],m[6]),yAxis:new Vector3(m[1],m[4],m[7]),zAxis:new Vector3(m[2],m[5],m[8])};}
     const rx = this.Rotation.X;
     const ry = this.Rotation.Y;
     const rz = this.Rotation.Z;
@@ -516,7 +537,9 @@ export class CFrame {
       rz = 0;
     }
 
-    return new CFrame(position, new Vector3(rx, ry, rz));
+    const result=new CFrame(position,new Vector3(rx,ry,rz));
+    result._matrix=[xAxis.X,yAxis.X,zAxis.X,xAxis.Y,yAxis.Y,zAxis.Y,xAxis.Z,yAxis.Z,zAxis.Z];
+    return result;
   }
 }
 
@@ -546,7 +569,8 @@ export class Color3 {
   static fromHex(hex: string): Color3 {
     let value = hex.trim();
     if (value.startsWith("#")) value = value.slice(1);
-    if (value.startsWith("0x") || value.startsWith("0X")) value = value.slice(2);
+    if (value.startsWith("0x") || value.startsWith("0X"))
+      value = value.slice(2);
 
     if (value.length === 3) {
       value = value
@@ -755,7 +779,8 @@ export class EnumType {
   }
 }
 
-export type EnumTypeWithItems<T extends string> = EnumType & Record<T, EnumItem>;
+export type EnumTypeWithItems<T extends string> = EnumType &
+  Record<T, EnumItem>;
 
 export type PartTypeEnum = EnumTypeWithItems<"Block" | "Ball" | "Cylinder">;
 export type MaterialEnum = EnumTypeWithItems<
@@ -768,9 +793,15 @@ export type MaterialEnum = EnumTypeWithItems<
  * `Enum.Material.Neon` with full type safety.
  */
 export const Enum: {
+  EasingStyle: EnumTypeWithItems<"Linear" | "Sine" | "Back" | "Quad" | "Quart" | "Quint" | "Bounce" | "Elastic" | "Exponential" | "Circular" | "Cubic">;
+  EasingDirection: EnumTypeWithItems<"In" | "Out" | "InOut">;
+  PlaybackState: EnumTypeWithItems<"Begin" | "Delayed" | "Playing" | "Paused" | "Completed" | "Cancelled">;
   PartType: PartTypeEnum;
   Material: MaterialEnum;
 } = {
+  EasingStyle: new EnumType("EasingStyle", {Linear:0, Sine:1, Back:2, Quad:3, Quart:4, Quint:5, Bounce:6, Elastic:7, Exponential:8, Circular:9, Cubic:10}) as typeof Enum.EasingStyle,
+  EasingDirection: new EnumType("EasingDirection", {In:0,Out:1,InOut:2}) as typeof Enum.EasingDirection,
+  PlaybackState: new EnumType("PlaybackState", {Begin:0,Delayed:1,Playing:2,Paused:3,Completed:4,Cancelled:5}) as typeof Enum.PlaybackState,
   PartType: new EnumType("PartType", {
     Block: 1,
     Ball: 0,

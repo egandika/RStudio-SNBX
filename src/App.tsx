@@ -1,3 +1,9 @@
+import { browserLiveWorkerSession } from "./runtime/liveWorkerSession";
+import { LiveWorkerPanel } from "./editor/LiveWorkerPanel";
+import type { ProjectDocument } from "./storage/serialization";
+import { browserIsolatedPlaytest } from "./runtime/browserIsolatedPlaytest";
+import { FidelityError,PROJECT_LIMITS,deserializeProject,WORKER_SERIALIZATION_LIMITS, serializeProject } from "./storage/serialization";
+import { RUNTIME_CAPABILITIES } from "./runtime/runtimeCapabilities";
 import { lazy, Suspense, useEffect, useState, useRef } from "react";
 import { AgentTools } from "./bridge/agentTools";
 import { AgentWsClient } from "./bridge/wsClient";
@@ -17,8 +23,8 @@ import { Toolbar, type InsertClass } from "./editor/Toolbar";
 import { Explorer } from "./editor/Explorer";
 import { PropertiesPanel } from "./editor/PropertiesPanel";
 import { OutputPanel, type StudioLog } from "./editor/OutputPanel";
-import { saveProjectToIDB, loadProjectFromIDB } from "./storage/projectDb";
-import { downloadRbxlx } from "./storage/rbxlx";
+import { ProjectConflictError,saveProjectToIDB, loadProjectFromIDB } from "./storage/projectDb";
+import { importRbxlx,inspectRbxlx,downloadRbxlx } from "./storage/rbxlx";
 import { configureSession, getTabSession } from "./multiplayer/session";
 const ScriptEditor = lazy(() =>
   import("./editor/ScriptEditor").then((m) => ({ default: m.ScriptEditor })),
@@ -40,7 +46,33 @@ export default function App() {
     logsRef.current = [...logsRef.current, entry];
     setLogs(logsRef.current);
   };
+  const [workerDocument,setWorkerDocument]=useState<ProjectDocument|null>(null);
+  const [probing,setProbing]=useState(false);
   const [busy, setBusy] = useState(false);
+  const importInput=useRef<HTMLInputElement>(null);
+  const downloadProject=()=>{
+    try{
+      const data=serializeProject(playtest.editor),url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+      const anchor=document.createElement('a');anchor.href=url;anchor.download='rstudio.project.json';anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      info('Lossless project JSON exported (sandbox format, not native Studio).');
+    }catch(error){info(String(error),'error');}
+  };
+  const importProject=async(file:File)=>{
+    if(busy||playtest.state!=='edit'||browserLiveWorkerSession.isRunning)return;
+    setBusy(true);const original=playtest.editor;let before='';let staged:import('./runtime/instance').DataModel|undefined;
+    try{
+      try{before=JSON.stringify(serializeProject(original).root);}catch{before='';}
+      if(file.size>PROJECT_LIMITS.bytes)throw new Error('Project file resource limit exceeded');
+      const source=await file.text();
+      if(/\.json$/i.test(file.name))staged=deserializeProject(JSON.parse(source));
+      else if(/\.(rbxlx|rbxmx)$/i.test(file.name)){const imported=importRbxlx(source,{model:/\.rbxmx$/i.test(file.name)});staged=imported.game;for(const message of imported.report.transformations??[])info(message);}
+      else throw new Error('Choose a .json, .rbxlx or .rbxmx file; binary .rbxl/.rbxm is not supported.');
+      if(playtest.editor!==original||playtest.state!=='edit'||browserLiveWorkerSession.isRunning||(before!==''&&before!==JSON.stringify(serializeProject(original).root)))throw new Error('Editor changed during import; import cancelled.');
+      if(!window.confirm(`Import ${file.name}? The file passed validation. Replace unsaved editor changes?`))return;
+      playtest.replaceEditor(staged);staged=undefined;original.Destroy();info(`Project imported: ${file.name}. Native Studio verification has not been performed.`);
+    }catch(error){info(`Import refused; editor preserved: ${String(error)}`,'error');}
+    finally{staged?.Destroy();setBusy(false);}
+  };
   const [panel, setPanel] = useState("scene");
   const [session, setSession] = useState(() => ({ ...getTabSession() }));
   const info = (message: string, type: StudioLog["type"] = "system") =>
@@ -79,6 +111,8 @@ export default function App() {
       changed.Disconnect();
       output.Disconnect();
       clearInterval(timer);
+      browserIsolatedPlaytest.cancel();
+      browserLiveWorkerSession.stop();
       playtest.stop();
     };
   }, []);
@@ -135,12 +169,15 @@ export default function App() {
     update();
     info(`Dihapus: ${target.Name}`);
   };
-  const storage = async (action: "save" | "load") => {
+  const storage = async (action: "save" | "load" | "previous") => {
     if (busy || playtest.state !== "edit") return;
     setBusy(true);
     try {
       if (action === "save") {
-        await saveProjectToIDB(playtest.editor);
+        try{await saveProjectToIDB(playtest.editor);}catch(error){
+          if(!(error instanceof ProjectConflictError)||!window.confirm(`${error.message} Overwrite the saved slot explicitly? The last valid current revision will become Previous.`))throw error;
+          await saveProjectToIDB(playtest.editor,{overwrite:true});
+        }
         info("Project tersimpan ke IndexedDB.");
       } else {
         if (
@@ -149,7 +186,7 @@ export default function App() {
           )
         )
           return;
-        const loaded = await loadProjectFromIDB();
+        const loaded = await loadProjectFromIDB(action==='previous'?'previous':'current');
         if (!loaded) {
           info("Belum ada project tersimpan.");
           return;
@@ -166,6 +203,8 @@ export default function App() {
     }
   };
   const start = async () => {
+    if(workerDocument||browserLiveWorkerSession.isRunning)throw new Error("Close Worker View before legacy Play");
+    if(browserIsolatedPlaytest.isRunning)throw new Error("Wait for or cancel Worker Probe before live Play");
     logsRef.current = [];
     setLogs([]);
     try {
@@ -180,6 +219,8 @@ export default function App() {
   actionsRef.current = {
     play: start,
     stop: () => {
+      browserIsolatedPlaytest.cancel();
+      browserLiveWorkerSession.stop();
       playtest.stop();
       info("Playtest dihentikan. Tree editor dipulihkan.");
     },
@@ -188,11 +229,22 @@ export default function App() {
     setSession({ ...configureSession(update) });
   return (
     <div className="studio-shell">
+      <input ref={importInput} type="file" aria-label="Import project file" style={{display:'none'}} accept=".json,.rbxlx,.rbxmx" onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void importProject(file);}}/>
       <Toolbar
         state={playtest.state}
         connected={bridgeStatus.connected}
         bridgeId={bridgeStatus.id}
-        busy={busy}
+        busy={busy||probing||!!workerDocument}
+        onLiveWorker={()=>{try{setWorkerDocument(serializeProject(playtest.editor,WORKER_SERIALIZATION_LIMITS));}catch(error){info(String(error),"error");}}}
+        probing={probing}
+        onCancelProbe={()=>browserIsolatedPlaytest.cancel()}
+        onProbe={()=>{
+          setProbing(true);
+          void Promise.resolve().then(()=>{if(browserLiveWorkerSession.isRunning)throw new Error("Stop Interactive Worker before probe");return browserIsolatedPlaytest.run(serializeProject(playtest.editor,WORKER_SERIALIZATION_LIMITS));}).then(result=>{
+            for(const log of result.logs)appendLog(log);
+            info(`Worker Probe: ${result.status} · ${Math.round(result.elapsedMs)}ms · gameplay ${result.verdict}`,result.status==='completed'?'system':'warn');
+          }).catch(error=>info(String(error),'error')).finally(()=>setProbing(false));
+        }}
         role={session.role}
         room={session.room}
         onRole={(role) => changeSession({ role })}
@@ -205,9 +257,23 @@ export default function App() {
         onInsert={insert}
         onSave={() => void storage("save")}
         onLoad={() => void storage("load")}
+        onRecover={()=>void storage('previous')}
+        onImport={()=>importInput.current?.click()}
+        onAssetAudit={()=>{void import('./assets/assetAudit').then(async({auditProjectAssets})=>{
+          const report=await auditProjectAssets(serializeProject(playtest.editor,WORKER_SERIALIZATION_LIMITS));
+          const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
+          const anchor=document.createElement('a');anchor.href=url;anchor.download='rstudio.assets.json';anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+          info(`Asset audit: ${report.summary.unique} literal candidates; loading and permissions NOT verified.`);
+        }).catch(error=>info(`Asset audit refused: ${String(error)}`,'error'));}}
+        onDownloadProject={downloadProject}
         onExport={() => {
           try {
-            downloadRbxlx(game);
+            const report=inspectRbxlx(game);
+            if(report.issues.some(i=>i.severity==='error'))throw new FidelityError(report);
+            if(!report.lossless&&!window.confirm(`Native export has ${report.issues.length} fidelity losses:\n${report.issues.slice(0,8).map(i=>`${i.path}: ${i.message}`).join('\n')}\nContinue with this lossy XML? Use Export Project JSON for a lossless sandbox backup.`))return;
+            downloadRbxlx(game,{allowLossy:!report.lossless});
+            for(const issue of report.issues.slice(0,50))info(`${issue.code}: ${issue.path} — ${issue.message}`,'warn');
+            if(report.issues.length>50)info(`${report.issues.length-50} additional fidelity issues omitted from the console; inspect reportOnly via the agent API.`,'warn');
             info(
               "Export Roblox XML v4 selesai. Source disimpan sebagai CDATA.",
             );
@@ -280,6 +346,7 @@ export default function App() {
             >
               <div className="viewport-toolbar">
                 <span>{playing ? "PLAY SESSION" : "WORLD VIEW"}</span>
+                <span title={RUNTIME_CAPABILITIES.limitations.join(". ")}>Trusted code only · cooperative runtime</span>
                 <small>
                   {playing
                     ? "Klik viewport · WASD + Space"
@@ -325,6 +392,7 @@ export default function App() {
           onChange={update}
         />
       </div>
+      {workerDocument&&<LiveWorkerPanel document={workerDocument} onClose={()=>setWorkerDocument(null)}/>}
       <footer className="studio-footer">
         <span className="footer-dot" />
         {playing

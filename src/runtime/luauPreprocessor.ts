@@ -34,6 +34,21 @@ export function preprocessLuau(source: string): string {
     else if (functionPending && t === '(') { functionParams = 1; functionPending = false; }
     else if (functionParams && t === '(') functionParams++;
     else if (functionParams && t === ')') { functionParams--; if (!functionParams && tokens[i + 1]?.text === ':') { i = removeType(i + 1); continue; } }
+    if (t === '::') {
+      // Only nominal datatype/class assertions are supported by this runtime.
+      // Erasure never substitutes a value or changes original source locations.
+      const name = tokens[i + 1];
+      if (!name || !/^[A-Za-z_]\w*$/.test(name.text))
+        throw new SyntaxError('Only named Luau type assertions are supported');
+      let end = i + 1;
+      while (tokens[end + 1]?.text === '.' && /^[A-Za-z_]\w*$/.test(tokens[end + 2]?.text ?? '')) end += 2;
+      if (tokens[end + 1]?.text === '?') end++;
+      if (['<', '|', '&', '{', '->', '::'].includes(tokens[end + 1]?.text))
+        throw new SyntaxError('Complex Luau type assertions are unsupported');
+      edits.push({start: token.start, end: tokens[end].end, text: (source.slice(token.start,tokens[end].end).match(/\n/g) ?? []).join('')});
+      i = end;
+      continue;
+    }
     if (t === ':' && (localDeclaration || functionParams > 0) && tokens[i + 2]?.text !== '(') { i = removeType(i); continue; }
     if (t === 'for' || t === 'while' || t === 'repeat') {
       const label = `__luau_continue_${++labelId}`;

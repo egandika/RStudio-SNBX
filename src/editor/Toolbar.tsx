@@ -32,8 +32,16 @@ interface Props {
   onInsert: (kind: InsertClass) => void;
   onSave: () => void;
   onLoad: () => void;
+  onRecover:()=>void;
+  onImport:()=>void;
+  onDownloadProject:()=>void;
+  onAssetAudit:()=>void;
   onExport: () => void;
   onBot: () => void;
+  probing: boolean;
+  onProbe: () => void;
+  onCancelProbe: () => void;
+  onLiveWorker: () => void;
 }
 export function Toolbar(p: Props) {
   const editing = p.state === "edit";
@@ -53,15 +61,18 @@ export function Toolbar(p: Props) {
           <button
             className="play-button"
             disabled={!editing || p.busy}
-            onClick={p.onPlay}
+            onClick={p.onLiveWorker}
           >
             <Play size={14} />
-            Play
+            Interactive Worker
           </button>
           <button className="stop-button" disabled={editing} onClick={p.onStop}>
             <Square size={14} />
             Stop
           </button>
+          <button disabled={!editing || p.busy} onClick={p.onPlay} title="Cooperative main-thread execution; trusted projects only">Legacy Play (trusted)</button>
+          <button disabled={!editing || p.busy} onClick={p.onProbe}>Worker Probe (1s)</button>
+          <button disabled={!p.probing} onClick={p.onCancelProbe}>Cancel Probe</button>
           <span className={"status " + (p.state === "playing" ? "live" : "")}>
             {p.state.toUpperCase()}
           </span>
@@ -100,6 +111,10 @@ export function Toolbar(p: Props) {
             <FolderOpen size={13} />
             Load Project
           </button>
+          <button disabled={!editing||p.busy} onClick={p.onRecover}>Recover Previous</button>
+          <button disabled={!editing||p.busy} onClick={p.onImport}>Import Project</button>
+          <button disabled={!editing||p.busy} onClick={p.onAssetAudit}>Audit Assets</button>
+          <button disabled={!editing||p.busy} onClick={p.onDownloadProject}>Export Project JSON</button>
           <button disabled={!editing || p.busy} onClick={p.onExport}>
             <Download size={13} />
             Export .rbxlx
@@ -117,6 +132,7 @@ export function Toolbar(p: Props) {
           </select>
           <input
             aria-label="Simulation room"
+            maxLength={64}
             title="Same room and project in each tab; one Server per room"
             value={p.room}
             disabled={!editing}
